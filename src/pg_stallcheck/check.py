@@ -70,13 +70,13 @@ def check(
         return Report(scratch.version, budget_ms, Scale(1), {}, [])
     with scratch.connect(empty) as connection:
         tables = with_parents(connection, set(locked), locked)
-        production = read_counts(connection, counts, tables)
+        production, widths = read_counts(connection, counts, tables)
     scale = Scale.choose(production, rows)
     scale.check_budget(budget_ms, production)
     text = " ".join(path.read_text() for path in migrations)
     sizes = []
     for size in scale.rows(production):
-        database = create_filled(scratch, empty, tables, size, seed)
+        database = create_filled(scratch, empty, tables, size, widths, seed)
         with scratch.connect(database) as connection:
             busy = [table for table in tables if table.name in locked]
             jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
@@ -121,28 +121,35 @@ def least(outcomes: list[Outcome]) -> float:
     return min((outcome.wait_ms for outcome in outcomes if outcome.wait_ms), default=0)
 
 
-def read_counts(connection: psycopg.Connection, path: Path, tables: list[Table]) -> dict[str, int]:
+def read_counts(
+    connection: psycopg.Connection, path: Path, tables: list[Table]
+) -> tuple[dict[str, int], dict[str, int]]:
     try:
         given = tomllib.loads(path.read_text())
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise StallcheckError(f"cannot read {path}: {error}") from error
-    counts = {}
-    for name, count in flatten(given):
-        if type(count) is not int or count < 1:
-            raise StallcheckError(f"{path}: {'.'.join(name)} must be a number of rows, at least 1, not {count!r}.")
-        counts[table_name(connection, name)] = count
-    if missing := [table.name for table in tables if table.name not in counts]:
+    rows, widths = {}, {}
+    for name, size in flatten(given):
+        size = size if isinstance(size, dict) else {"rows": size}
+        if any(type(number) is not int or number < 1 for number in size.values()):
+            raise StallcheckError(f"{path}: {'.'.join(name)} must have at least 1 row, as a whole number, not {size}.")
+        table = table_name(connection, name)
+        rows[table] = size["rows"]
+        if "bytes" in size:
+            widths[table] = size["bytes"]
+    if missing := [table.name for table in tables if table.name not in rows]:
         raise StallcheckError(
             f"{path} has no row count for {', '.join(missing)}. The migration locks them or needs their rows. "
             f"Add for example: {missing[0]} = 1_000_000"
         )
-    return {table.name: counts[table.name] for table in tables}
+    return {table.name: rows[table.name] for table in tables}, widths
 
 
 def flatten(table: dict, *prefix: str) -> list[tuple[tuple[str, ...], object]]:
     pairs = []
     for key, value in table.items():
-        pairs += flatten(value, *prefix, key) if isinstance(value, dict) else [((*prefix, key), value)]
+        nested = isinstance(value, dict) and value.keys() not in ({"rows"}, {"rows", "bytes"})
+        pairs += flatten(value, *prefix, key) if nested else [((*prefix, key), value)]
     return pairs
 
 
@@ -175,13 +182,15 @@ def create_schema(scratch: Scratch, paths: list[Path]) -> str:
     return database
 
 
-def create_filled(scratch: Scratch, schema: str, tables: list[Table], rows: dict[str, int], seed: Path | None) -> str:
+def create_filled(
+    scratch: Scratch, schema: str, tables: list[Table], rows: dict[str, int], widths: dict[str, int], seed: Path | None
+) -> str:
     database = scratch.create(schema)
     with scratch.connect_unlimited(database) as connection:
         if seed:
             connection.execute("CREATE TEMPORARY TABLE stallcheck_rows (name text, rows bigint)")
             connection.cursor().executemany("INSERT INTO stallcheck_rows VALUES (%s, %s)", list(rows.items()))
             load(connection, seed)
-        fill(connection, tables, rows)
+        fill(connection, tables, rows, widths)
         connection.execute("VACUUM ANALYZE")
     return database

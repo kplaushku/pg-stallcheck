@@ -100,7 +100,7 @@ def test_a_migration_that_locks_nothing_passes(stallcheck):
         ("ALTER TABLE nope ADD x integer", {}, 'migration.sql:1: relation "nope" does not exist'),
         ("SELECT 1; SELEC 2", {}, 'migration.sql:1: syntax error at or near "SELEC"'),
         ("ALTER TABLE orders ADD x integer", {"tables": ""}, "has no row count for orders."),
-        ("ALTER TABLE orders ADD x integer", {"tables": "orders = '5M'"}, "orders must be a number of rows"),
+        ("ALTER TABLE orders ADD x integer", {"tables": "orders = '5M'"}, "orders must have at least 1 row"),
         ("ALTER TABLE orders ADD x integer", {"tables": "shop.orders = 5"}, "no table named shop.orders"),
         ("ALTER TABLE orders ADD x integer", {"tables": "orders 5"}, "tables.toml: Expected '='"),
         (

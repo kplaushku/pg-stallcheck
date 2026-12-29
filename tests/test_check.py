@@ -31,8 +31,8 @@ def test_the_seed_goes_first_and_the_generator_does_the_rest(scratch, files):
     with scratch.connect(schema) as connection:
         tables = with_parents(connection, {"orders"}, {})
     with pytest.raises(StallcheckError, match=r'check constraint "coupons_code_check".*--seed'):
-        create_filled(scratch, schema, tables, ROWS, None)
-    with scratch.connect(create_filled(scratch, schema, tables, ROWS, seed_file)) as connection:
+        create_filled(scratch, schema, tables, ROWS, {}, None)
+    with scratch.connect(create_filled(scratch, schema, tables, ROWS, {}, seed_file)) as connection:
         counts = connection.execute(
             "SELECT (SELECT count(*) FROM coupons), count(DISTINCT coupon), count(*) FROM orders"
         )
@@ -52,14 +52,26 @@ def test_a_broken_schema_file_is_reported_with_its_place(scratch, files):
         create_schema(scratch, files(broken="SELECT 1;\nALTER TABLE nope ADD x integer;"))
 
 
-def test_row_counts_can_be_written_by_the_production_server(scratch, tmp_path):
+def test_sizes_can_be_written_by_the_production_server(scratch, tmp_path):
     names = ["plain", '"Order Items"', 'shop."Orders"']
-    query = """SELECT format('%s = %s', oid::regclass, greatest(reltuples, 1)::bigint) FROM pg_class
-               WHERE relkind IN ('r', 'p') AND relnamespace IN ('public'::regnamespace, 'shop'::regnamespace)"""
+    query = """
+        SELECT format('%s = { rows = %s, bytes = %s }', oid::regclass, rows, greatest(pg_table_size(oid) / rows, 1))
+        FROM pg_class, greatest(reltuples::bigint, 1) AS rows
+        WHERE relkind = 'r' AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)"""
     with scratch.connect(scratch.create()) as connection:
         connection.execute("CREATE SCHEMA shop;" + "".join(f"CREATE TABLE {name} (id integer);" for name in names))
         connection.execute("INSERT INTO plain SELECT generate_series(1, 1234); ANALYZE")
         path = tmp_path / "tables.toml"
         path.write_text("\n".join(line for (line,) in connection.execute(query)))
-        counts = read_counts(connection, path, [read_table(connection, name) for name in names])
-    assert counts == {"plain": 1234, '"Order Items"': 1, 'shop."Orders"': 1}
+        rows, widths = read_counts(connection, path, [read_table(connection, name) for name in names])
+    assert rows == {"plain": 1234, '"Order Items"': 1, 'shop."Orders"': 1}
+    assert 40 < widths["plain"] < 100
+
+
+def test_a_plain_number_is_a_row_count(scratch, tmp_path):
+    path = tmp_path / "tables.toml"
+    path.write_text("a = 7\nshop.b = { rows = 8 }")
+    with scratch.connect(scratch.create()) as connection:
+        connection.execute("CREATE TABLE a (); CREATE SCHEMA shop; CREATE TABLE shop.b ();")
+        tables = [read_table(connection, name) for name in ("a", "shop.b")]
+        assert read_counts(connection, path, tables) == ({"a": 7, "shop.b": 8}, {})

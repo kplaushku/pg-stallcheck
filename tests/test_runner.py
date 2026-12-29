@@ -31,7 +31,7 @@ def check(scratch, tmp_path):
         later = discover(scratch, template, migration)
         with scratch.connect(template) as connection:
             tables = with_parents(connection, {"orders", "stock"}, later)
-            fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50})
+            fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50}, {})
             jobs = jobs or generated_jobs(connection, tables, text)
         return measure(scratch, template, migration, jobs, reader)
 
