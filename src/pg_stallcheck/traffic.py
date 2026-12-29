@@ -1,0 +1,157 @@
+import random
+import threading
+import time
+from dataclasses import dataclass, field
+
+import psycopg
+from psycopg import sql
+
+from .schema import Table
+from .scratch import Scratch
+
+PAUSE = 0.0005
+KEYS = 1000
+
+# A query waiting for a row waits for a transaction. Its tuple lock names the table.
+BLOCKED = """
+SELECT w.pid, w.waitstart::text, extract(epoch FROM clock_timestamp() - w.waitstart)::float8 * 1000,
+       coalesce(w.relation, r.relation), CASE WHEN w.locktype = 'relation' THEN w.mode END, pg_blocking_pids(w.pid)
+FROM pg_locks w
+LEFT JOIN pg_locks r ON r.pid = w.pid AND r.locktype = 'tuple' AND r.granted
+WHERE NOT w.granted AND w.waitstart IS NOT NULL AND w.pid = ANY(%s)"""
+
+HELD = "SELECT relation, mode FROM pg_locks WHERE pid = {} AND locktype = 'relation' AND granted"
+
+
+@dataclass(frozen=True)
+class Job:
+    label: str
+    statements: list[str]
+    keys: list[tuple] = field(default_factory=list, repr=False)
+
+
+@dataclass
+class Wait:
+    worker: "Worker"
+    relation: int | None
+    mode: str | None
+    statement: int
+    waited: float = 0
+    asked: float = 0
+    answered: float = 0
+    gone: float = float("inf")
+
+    @property
+    def ms(self) -> float:
+        overlapping = (end - start for start, end in self.worker.runs if start <= self.answered and end >= self.asked)
+        return min(self.waited + (self.gone - self.answered) * 1000, max(overlapping, default=float("inf")) * 1000)
+
+
+def generated_jobs(connection: psycopg.Connection, tables: list[Table], migration: str) -> list[Job]:
+    jobs = []
+    for table in tables:
+        name = sql.SQL(table.name)
+        where, keys = sql.SQL("false"), []  # still takes the table lock
+        if table.unique_keys:
+            columns = [sql.Identifier(column) for column in table.unique_keys[0]]
+            where = sql.SQL(" AND ").join(sql.SQL("{} = %s").format(column) for column in columns)
+            sample = sql.SQL("SELECT {} FROM {} ORDER BY random() LIMIT {}")
+            keys = connection.execute(sample.format(sql.SQL(", ").join(columns), name, KEYS)).fetchall()
+        read = sql.SQL("SELECT 1 FROM {} WHERE {}").format(name, where)
+        jobs.append(Job(f"reads of {table.name}", [read.as_string(connection)], keys))
+        writable = sorted((c.name for c in table.columns if not c.read_only), key=lambda column: column in migration)
+        write = sql.SQL("DELETE FROM {} WHERE false").format(name)
+        if writable:
+            column = sql.Identifier(writable[0])
+            write = sql.SQL("UPDATE {} SET {} = {} WHERE {}").format(name, column, column, where)
+        jobs.append(Job(f"writes to {table.name}", [write.as_string(connection)], keys if writable else []))
+    return jobs
+
+
+class Worker(threading.Thread):
+    def __init__(self, connection: psycopg.Connection, job: Job, traffic: "Traffic"):
+        super().__init__(daemon=True)
+        self.connection, self.job, self.traffic = connection, job, traffic
+        self.runs: list[tuple[float, float]] = []
+        self.failure: tuple[int, str] | None = None
+
+    def run(self) -> None:
+        draw = random.Random(7)
+        while not self.traffic.stopping.is_set() and not self.connection.closed:
+            key = draw.choice(self.job.keys) if self.job.keys else None
+            started = time.perf_counter()
+            try:
+                for statement in self.job.statements:
+                    self.connection.execute(statement, key)
+            except psycopg.Error as error:
+                self.failure = self.failure or (self.traffic.statement, str(error).splitlines()[0])
+                if not self.connection.closed:
+                    self.connection.rollback()
+            self.runs.append((started, time.perf_counter()))
+            time.sleep(PAUSE)
+
+
+class Traffic:
+    def __init__(self, scratch: Scratch, database: str, jobs: list[Job]):
+        self.stopping = threading.Event()
+        self.session = 0
+        self.statement = 0
+        self.spying = False
+        self.spied: set[tuple[int, str]] = set()
+        self.waits: list[Wait] = []
+        self._watched = threading.Event()
+        self._connection = scratch.connect_unlimited(database)
+        workers = [Worker(scratch.connect_unlimited(database), job, self) for job in jobs]
+        self.workers = {worker.connection.info.backend_pid: worker for worker in workers}
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def __enter__(self) -> "Traffic":
+        for thread in (*self.workers.values(), self._watcher):
+            thread.start()
+        while not all(worker.runs for worker in self.workers.values()):
+            time.sleep(0.01)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stopping.set()
+        for worker in self.workers.values():
+            worker.join()
+        self._watched.set()
+        self._watcher.join()
+        for connection in (self._connection, *(worker.connection for worker in self.workers.values())):
+            connection.close()
+
+    def _watch(self) -> None:
+        seen: dict[tuple[int, str], Wait] = {}
+        while not self._watched.is_set():
+            statement, asked = self.statement, time.perf_counter()
+            rows = self._connection.execute(BLOCKED, [list(self.workers)]).fetchall()
+            answered = time.perf_counter()
+            blockers = {pid: by for pid, *_, by in rows}
+            blocked = set()
+            for pid, since, waited, relation, mode, _ in rows:
+                if not behind(self.session, pid, blockers):
+                    continue
+                blocked.add((pid, since))
+                wait = seen.get((pid, since))
+                if wait is None:
+                    wait = seen[pid, since] = Wait(self.workers[pid], relation, mode, statement)
+                    self.waits.append(wait)
+                wait.statement, wait.waited, wait.asked, wait.answered = statement, waited, asked, answered
+            for key in seen.keys() - blocked:
+                seen.pop(key).gone = answered
+            if self.spying:
+                self.spied.update(self._connection.execute(HELD.format(self.session)).fetchall())
+            time.sleep(PAUSE)
+
+
+def behind(session: int, pid: int, blockers: dict[int, list[int]]) -> bool:
+    checked, queue = set(), [pid]
+    while queue:
+        for blocker in blockers.get(queue.pop(), []):
+            if blocker == session:
+                return True
+            if blocker not in checked:
+                checked.add(blocker)
+                queue.append(blocker)
+    return False
