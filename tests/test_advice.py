@@ -30,9 +30,9 @@ def advise(tmp_path):
     ],
 )
 def test_statements_with_a_known_safer_form(advise, sql, form):
-    text, link = advise(sql)
+    text, page = advise(sql)
     assert re.search(form, text)
-    assert link.startswith("https://www.postgresql.org/docs/current/")
+    assert ".html" in page
 
 
 @pytest.mark.parametrize(
@@ -51,6 +51,6 @@ def test_no_advice_is_better_than_repeating_the_statement(advise, sql):
 
 
 def test_a_lock_kept_by_the_rest_of_the_transaction_is_about_the_transaction(advise):
-    text, link = advise("ALTER TABLE t ADD a integer", outlived=True)
+    text, page = advise("ALTER TABLE t ADD a integer", outlived=True)
     assert text.startswith("The lock outlives the statement")
-    assert link.endswith("#LOCKING-TABLES")
+    assert page.endswith("#LOCKING-TABLES")

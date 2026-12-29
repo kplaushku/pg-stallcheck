@@ -5,7 +5,7 @@ import pytest
 from pg_stallcheck import cli
 
 SCHEMA = "CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL CHECK (amount > 0), note text);"
-HOLDS_THE_LOCK = "BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
+HOLDS_THE_LOCK = "SET lock_timeout = '100ms'; BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
 
 
 @pytest.fixture
@@ -39,34 +39,43 @@ def test_the_exit_code_says_whether_the_longest_wait_fits_the_budget(stallcheck)
     assert code == 1
     assert "OVER" in out
     assert "ALTER TABLE orders ADD x integer" in out
-    assert "Commit right after it" in out
+    assert "Commit right after it" in " ".join(out.split())
     code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "1s")
     assert code == 0
     assert out.endswith("Within budget.\n")
 
 
 def test_a_single_transaction_keeps_the_lock_until_the_file_ends(stallcheck):
-    migration = "ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3);"
+    migration = "SET lock_timeout = '100ms'; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3);"
     assert stallcheck(migration, "--budget", "200ms")[0] == 0
     assert stallcheck(migration, "--budget", "200ms", "--single-transaction")[0] == 1
+
+
+def test_a_migration_that_would_queue_behind_a_reader_fails_at_any_size(stallcheck):
+    code, out, _ = stallcheck("ALTER TABLE orders ADD x integer", "--format", "json")
+    [statement] = json.loads(out)["statements"]
+    assert (code, statement["over_budget"], statement["behind_reader_over_budget"]) == (1, False, True)
+    assert 4500 < statement["behind_reader_ms"] < 7000
+    assert stallcheck("SET lock_timeout = '300ms'; ALTER TABLE orders ADD x integer")[0] == 0
 
 
 def test_your_own_queries_replace_the_generated_ones(stallcheck):
     assert stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT 'orders are not involved'")[0] == 0
     code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT max(amount) FROM orders;")
     assert code == 1
-    assert "SELECT max(amount) FROM orders" in out
+    assert "blocks SELECT max(amount) FROM orders." in " ".join(out.split())
 
 
 def test_traffic_that_the_migration_breaks_is_named(stallcheck):
-    code, out, _ = stallcheck("ALTER TABLE orders RENAME note TO memo", traffic="SELECT note FROM orders WHERE id = 1")
+    rename = "SET lock_timeout = '100ms'; ALTER TABLE orders RENAME note TO memo"
+    code, out, _ = stallcheck(rename, traffic="SELECT note FROM orders WHERE id = 1")
     assert code == 0
-    assert 'this traffic fails, so its waits are unknown: SELECT note FROM orders WHERE id = 1: column "note"' in out
+    assert 'its waits are unknown: SELECT note FROM orders WHERE id = 1: column "note"' in " ".join(out.split())
 
 
 def test_json_goes_to_stdout_and_nothing_else_does(stallcheck):
-    _, out, err = stallcheck("ALTER TABLE orders ADD x integer", "--format", "json")
-    assert json.loads(out)["statements"][0]["locks"] == {"orders": "AccessExclusiveLock"}
+    _, out, err = stallcheck("SET lock_timeout = '100ms'; ALTER TABLE orders ADD x integer", "--format", "json")
+    assert json.loads(out)["statements"][1]["locks"] == {"orders": "AccessExclusiveLock"}
     assert err == ""
 
 

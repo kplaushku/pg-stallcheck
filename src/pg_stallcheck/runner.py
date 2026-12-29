@@ -1,7 +1,8 @@
 import re
+import threading
 import time
-from collections.abc import Iterable
-from contextlib import nullcontext
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 import psycopg
@@ -13,18 +14,19 @@ from .scratch import Scratch
 from .sql import Statement
 from .traffic import HELD, Job, Traffic, Wait
 
-# Weakest to strongest, each with the weakest mode it conflicts with.
-MODES = [
-    "AccessShareLock",
-    "RowShareLock",
-    "RowExclusiveLock",
-    "ShareUpdateExclusiveLock",
-    "ShareLock",
-    "ShareRowExclusiveLock",
-    "ExclusiveLock",
-    "AccessExclusiveLock",
-]
-BLOCKED_FROM = dict(zip(MODES, [7, 6, 4, 3, 2, 2, 1, 0], strict=True))
+# Weakest to strongest, each with the index of the weakest mode it conflicts with.
+BLOCKED_FROM = {
+    "AccessShareLock": 7,
+    "RowShareLock": 6,
+    "RowExclusiveLock": 4,
+    "ShareUpdateExclusiveLock": 3,
+    "ShareLock": 2,
+    "ShareRowExclusiveLock": 2,
+    "ExclusiveLock": 1,
+    "AccessExclusiveLock": 0,
+}
+MODES = list(BLOCKED_FROM)
+ATTEMPTS = 5
 ROW_WAIT = 1
 
 
@@ -38,12 +40,35 @@ class Outcome:
     wait_ms: float = 0
     waiting: str = ""
     broken: list[str] = field(default_factory=list)
+    gave_up: str = ""
 
 
 class Migration:
     def __init__(self, files: list[list[list[Statement]]]):
         self.files = files
         self.alone: set[Statement] = set()
+
+
+@dataclass(frozen=True)
+class Reader:
+    tables: set[str]
+    seconds: float = 5
+
+    @contextmanager
+    def reading(self, scratch: Scratch, database: str, known: dict[int, Relation]) -> Iterator[None]:
+        with scratch.connect_unlimited(database) as session:
+            wanted = [relation.oid for relation in known.values() if relation.table in self.tables]
+            tables = "SELECT oid::regclass::text FROM pg_class WHERE oid = ANY(%s) AND relkind IN ('r', 'p')"
+            names = session.execute(tables, [wanted]).fetchall()
+            session.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            for (name,) in names:
+                session.execute(f"SELECT 1 FROM {name} LIMIT 1")
+            end = threading.Timer(self.seconds, session.close)
+            end.start()
+            try:
+                yield
+            finally:
+                end.cancel()
 
 
 def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, Table]:
@@ -65,13 +90,15 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
     return left
 
 
-def measure(scratch: Scratch, template: str, migration: Migration, jobs: list[Job]) -> list[Outcome]:
+def measure(
+    scratch: Scratch, template: str, migration: Migration, jobs: list[Job], reader: Reader | None = None
+) -> list[Outcome]:
     database = scratch.create(template)
     with scratch.connect(database) as catalog:
         known = relations(catalog)
     try:
         with Traffic(scratch, database, jobs) as traffic:
-            run = Run(migration, known, traffic)
+            run = Run(migration, known, traffic, reader)
             run.play(scratch, database)
     except StallcheckError as error:
         if isinstance(error.__cause__, errors.IntegrityError | errors.DataError):
@@ -92,8 +119,14 @@ def measure(scratch: Scratch, template: str, migration: Migration, jobs: list[Jo
 
 
 class Run:
-    def __init__(self, migration: Migration, known: dict[int, Relation], traffic: Traffic | None = None):
-        self.migration, self.known, self.traffic = migration, known, traffic
+    def __init__(
+        self,
+        migration: Migration,
+        known: dict[int, Relation],
+        traffic: Traffic | None = None,
+        reader: Reader | None = None,
+    ):
+        self.migration, self.known, self.traffic, self.reader = migration, known, traffic, reader
         self.outcomes: list[Outcome] = []
 
     def play(self, scratch: Scratch, database: str) -> list[Outcome]:
@@ -102,8 +135,28 @@ class Run:
                 if self.traffic:
                     self.traffic.session = session.info.backend_pid
                 for transaction in file:
-                    self.run_transaction(session, transaction)
+                    behind = self.reader.reading(scratch, database, self.known) if self.reader else nullcontext()
+                    self.run_until_it_goes_through(session, transaction, behind)
         return self.outcomes
+
+    def run_until_it_goes_through(
+        self, session: psycopg.Connection, transaction: list[Statement], behind: AbstractContextManager[None]
+    ) -> None:
+        first, gave_up = len(self.outcomes), {}
+        for attempt in range(ATTEMPTS):
+            try:
+                with behind if attempt == 0 else nullcontext():
+                    self.run_transaction(session, transaction)
+                break
+            except StallcheckError as error:
+                if not isinstance(error.__cause__, errors.LockNotAvailable | errors.QueryCanceled):
+                    raise
+                if attempt == ATTEMPTS - 1:
+                    raise StallcheckError(f"{error}, {ATTEMPTS} times in a row behind your traffic.") from error
+                gave_up[len(self.outcomes)] = str(error.__cause__) + drop_invalid_indexes(session)
+                del self.outcomes[first:]
+        for number, reason in gave_up.items():
+            self.outcomes[number].gave_up = reason
 
     def run_transaction(self, session: psycopg.Connection, transaction: list[Statement]) -> None:
         first, held = len(self.outcomes), {}
@@ -115,7 +168,8 @@ class Run:
                 found, commits = self.execute(session, statement, only=len(transaction) == 1)
             except psycopg.Error as error:
                 raise StallcheckError(f"{statement.place}: {str(error).strip()}") from error
-            seconds, locks = time.perf_counter() - started, self.strongest(found)
+            seconds = time.perf_counter() - started
+            locks = strongest((self.known[oid].table, mode) for oid, mode in found if oid in self.known)
             added = {table: mode for table, mode in locks.items() if held.get(table) != mode}
             self.outcomes.append(Outcome(statement, first, added, seconds, commits))
             held = locks
@@ -139,13 +193,6 @@ class Run:
             session.execute(statement.sql)
         return locks, transactions_so_far(session) - before - 1
 
-    def strongest(self, locks: Iterable[tuple[int, str]]) -> dict[str, str]:
-        modes: dict[str, str] = {}
-        for oid, mode in locks:
-            if relation := self.known.get(oid):
-                modes[relation.table] = max(modes.get(relation.table, mode), mode, key=MODES.index)
-        return modes
-
     def culprit(self, wait: Wait) -> Outcome:
         running = self.outcomes[wait.statement]
         needed = BLOCKED_FROM[wait.mode] if wait.mode else ROW_WAIT
@@ -154,6 +201,21 @@ class Run:
                 if (mode := outcome.locks.get(relation.table)) and MODES.index(mode) >= needed:
                     return outcome
         return running
+
+
+def strongest(locks: Iterable[tuple[str, str]]) -> dict[str, str]:
+    modes: dict[str, str] = {}
+    for table, mode in locks:
+        modes[table] = max(modes.get(table, mode), mode, key=MODES.index)
+    return modes
+
+
+def drop_invalid_indexes(session: psycopg.Connection) -> str:
+    session.rollback()
+    invalid = session.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid").fetchall()
+    for (index,) in invalid:
+        session.execute(f"DROP INDEX CONCURRENTLY {index}")
+    return "".join(f", leaving the invalid index {index} to drop before the next try" for (index,) in invalid)
 
 
 def transactions_so_far(session: psycopg.Connection) -> int:

@@ -18,28 +18,19 @@ def main() -> None:
 
 
 def command(arguments: list[str]) -> int:
-    options = parse(arguments)
+    options = vars(parse(arguments))
+    dsn, form = options.pop("dsn"), options.pop("format")
     try:
-        with Scratch(options.dsn) as scratch:
-            report = check(
-                scratch,
-                schema=options.schema,
-                counts=options.tables,
-                migrations=options.migrations,
-                budget_ms=options.budget,
-                rows=options.rows,
-                seed=options.seed,
-                traffic=options.traffic,
-                single_transaction=options.single_transaction,
-            )
+        with Scratch(dsn) as scratch:
+            report = check(scratch, **options)
     except StallcheckError as error:
         print(f"pg-stallcheck: {error}", file=sys.stderr)
         return 2
-    print(FORMATS[options.format](report))
+    print(FORMATS[form](report))
     return 1 if report.failed else 0
 
 
-def budget(text: str) -> float:
+def duration(text: str) -> float:
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(ms|s|min)", text)
     if not match:
         raise argparse.ArgumentTypeError(f"{text!r} is not a duration such as 500ms, 2s or 1min")
@@ -59,29 +50,31 @@ def parse(arguments: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="pg-stallcheck",
         description="Runs a migration next to live traffic at two small table sizes and predicts how long queries "
-        "would wait in production. Exit code: 0 within budget, 1 over budget, 2 error.",
+        "would wait in production. Exits with 0 within budget, 1 over budget, 2 when the check could not be done.",
     )
     add = parser.add_argument
-    add("migrations", nargs="+", type=Path, metavar="migration", help="SQL files to check, in order")
+    path = {"type": Path, "metavar": "FILE"}
+    add("migrations", nargs="+", **path, help="SQL files to check, in order")
+    add("--schema", action="append", required=True, **path, help="SQL to run first: a dump or the earlier migrations")
+    add("--tables", dest="counts", required=True, **path, help="TOML with production row counts: orders = 5_000_000")
+    add("--dsn", default="", help="server where databases may be created and dropped; the PG* variables fill the gaps")
     add(
-        "--schema",
-        action="append",
-        type=Path,
-        required=True,
-        help="SQL to run first, repeatable: a schema dump, or the earlier migrations",
+        "--budget",
+        dest="budget_ms",
+        type=duration,
+        default="500ms",
+        metavar="TIME",
+        help="longest wait to accept, 500ms by default",
     )
-    add("--tables", type=Path, required=True, help="TOML file with production row counts: orders = 5_000_000")
-    add("--dsn", default="", help="server where databases may be created and dropped (default: the PG* variables)")
-    add("--budget", type=budget, default=500.0, metavar="500ms", help="longest wait to accept (default: 500ms)")
     add(
         "--rows",
         type=row_count,
-        help="rows in the largest table at the larger size (default: 250,000, or a "
-        "twentieth of production if that is more)",
+        metavar="N",
+        help="rows in the largest table, by default 250,000 or production / 20 if more",
     )
-    add("--seed", type=Path, help="SQL that inserts rows the generator cannot")
-    add("--traffic", type=Path, help="SQL with your own queries, instead of generated reads and updates by key")
+    add("--seed", **path, help="SQL that inserts the rows the generator cannot")
+    add("--traffic", **path, help="SQL with your own queries, instead of reads and updates by primary key")
     add("--single-transaction", action="store_true", help="wrap each file in BEGIN and COMMIT, as many tools do")
-    add("--format", choices=FORMATS, default="text", help="default: text")
+    add("--format", choices=FORMATS, default="text", help="text by default")
     add("--version", action="version", version=version("pg-stallcheck"))
     return parser.parse_args(arguments)
