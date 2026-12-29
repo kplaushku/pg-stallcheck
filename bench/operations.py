@@ -1,12 +1,14 @@
 import json
 import sys
 import tempfile
+from collections.abc import Callable
 from math import log2
 from pathlib import Path
+from statistics import mean, median
 
 import psycopg
 
-from pg_stallcheck.check import REPEATS, check, create_filled, create_schema, read_migration, undisturbed
+from pg_stallcheck.check import check, create_filled, create_schema, read_migration, undisturbed
 from pg_stallcheck.report import duration, lock_names
 from pg_stallcheck.runner import discover, measure
 from pg_stallcheck.schema import with_parents
@@ -39,6 +41,7 @@ OPERATIONS = {
     "create index concurrently": "CREATE INDEX CONCURRENTLY ON orders (customer_id)",
 }
 RESULTS = Path(__file__).with_name("results.json")
+RUNS = 3
 
 
 def main(names: list[str]) -> None:
@@ -57,8 +60,8 @@ def main(names: list[str]) -> None:
         jobs = build_big_table(scratch, schema, files["migration.sql"])
         for name in names or OPERATIONS:
             files["migration.sql"].write_text(f"SET lock_timeout = '1s'; {OPERATIONS[name]}")
-            results[name] = compare(scratch, schema, files, jobs)
-            print(f"{name}: {results[name]}", flush=True)
+            results.setdefault(name, []).append(compare(scratch, schema, files, jobs))
+            print(f"{name}: {results[name][-1]}", flush=True)
             RESULTS.write_text(json.dumps(results, indent=1) + "\n")
     tables = (
         f"{table(results)}\nThe error when the same two waits are extended in other ways:\n\n{other_models(results)}"
@@ -92,7 +95,7 @@ def compare(scratch: Scratch, schema: str, files: dict[str, Path], jobs: list[Jo
     migration = read_migration([files["migration.sql"]], False)
     locked = discover(scratch, schema, migration)
     jobs = [job for job in jobs if job.label.split()[-1] in locked]
-    runs = [measure(scratch, BIG, migration, jobs)[-1] for _ in range(REPEATS)]
+    runs = [measure(scratch, BIG, migration, jobs)[-1] for _ in range(RUNS)]
     return {
         "postgres": report.version,
         "lock": lock_names(result.locks),
@@ -105,42 +108,59 @@ def compare(scratch: Scratch, schema: str, files: dict[str, Path], jobs: list[Jo
     }
 
 
-def table(results: dict[str, dict]) -> str:
+def table(results: dict[str, list[dict]]) -> str:
     lines = [
-        "| operation | lock | 50,000 rows | 250,000 rows | predicted, 5,000,000 | measured, 5,000,000 | error |",
-        "|---|---|--:|--:|--:|--:|--:|",
+        "| operation | lock | 50,000 rows | 250,000 rows | 5,000,000 predicted | and measured | error in each round |",
+        "|---|---|--:|--:|--:|--:|---|",
     ]
-    for name, result in in_order(results):
-        predicted, limit = result["predicted_ms"], result["resolution_ms"]
-        cells = [name, result["lock"], duration(result["small_ms"]), duration(result["large_ms"])]
-        cells.append(f"< {duration(limit)}" if predicted < limit else duration(predicted))
-        lines.append(f"| {' | '.join([*cells, duration(result['real_ms']), error(predicted, result)])} |")
+    for name, rounds in in_order(results):
+        small, large, predicted, real = (
+            median(result[f"{key}_ms"] for result in rounds) for key in ("small", "large", "predicted", "real")
+        )
+        limit = rounds[0]["resolution_ms"]
+        cells = [name, rounds[0]["lock"], duration(small), duration(large)]
+        cells += [f"< {duration(limit)}" if predicted < limit else duration(predicted), duration(real)]
+        lines.append(f"| {' | '.join([*cells, errors(rounds, line)])} |")
     return "\n".join(lines) + "\n"
 
 
-def other_models(results: dict[str, dict]) -> str:
-    lines = ["| operation | line | proportional | n log n |", "|---|--:|--:|--:|"]
+def other_models(results: dict[str, list[dict]]) -> str:
+    models = {"line": line, "proportional": proportional, "n log n": n_log_n}
+    lines = [f"| operation | {' | '.join(models)} |", "|---|---|---|---|"]
+    lines += [
+        f"| {' | '.join([name, *(errors(rounds, model) for model in models.values())])} |"
+        for name, rounds in in_order(results)
+    ]
+    told = [
+        result for _, rounds in in_order(results) for result in rounds if result["real_ms"] >= result["resolution_ms"]
+    ]
+    sizes = [mean(abs(model(result) / result["real_ms"] - 1) for result in told) for model in models.values()]
+    return "\n".join([*lines, f"| average size | {' | '.join(f'{100 * size:.0f}%' for size in sizes)} |"]) + "\n"
+
+
+def line(result: dict) -> float:
+    return result["predicted_ms"]
+
+
+def proportional(result: dict) -> float:
+    return result["large_ms"] / 0.05
+
+
+def n_log_n(result: dict) -> float:
     small, large, production = (share * log2(share * PRODUCTION["orders"]) for share in (0.01, 0.05, 1))
-    sizes = []
-    for name, result in in_order(results):
-        growth = max(0, result["large_ms"] - result["small_ms"]) / (large - small)
-        models = result["predicted_ms"], result["large_ms"] / 0.05, result["large_ms"] + growth * (production - large)
-        lines.append(f"| {' | '.join([name, *(error(predicted, result) for predicted in models)])} |")
-        if result["real_ms"] >= result["resolution_ms"]:
-            sizes.append([abs(predicted / result["real_ms"] - 1) for predicted in models])
-    means = [f"{100 * sum(column) / len(sizes):.0f}%" for column in zip(*sizes, strict=True)]
-    lines.append(f"| average, ignoring the sign and what is too short to tell | {' | '.join(means)} |")
-    return "\n".join(lines) + "\n"
+    growth = max(0, result["large_ms"] - result["small_ms"]) / (large - small)
+    return result["large_ms"] + growth * (production - large)
 
 
-def in_order(results: dict[str, dict]) -> list[tuple[str, dict]]:
+def errors(rounds: list[dict], model: Callable[[dict], float]) -> str:
+    if max(result["real_ms"] for result in rounds) < rounds[0]["resolution_ms"]:
+        highest = max(map(model, rounds))
+        return "too short to tell" if highest < rounds[0]["resolution_ms"] else f"up to {duration(highest)} predicted"
+    return ", ".join(f"{100 * (model(result) / result['real_ms'] - 1):+.0f}%" for result in rounds)
+
+
+def in_order(results: dict[str, list[dict]]) -> list[tuple[str, list[dict]]]:
     return [(name, results[name]) for name in OPERATIONS if name in results]
-
-
-def error(predicted: float, result: dict) -> str:
-    if max(predicted, result["real_ms"]) < result["resolution_ms"]:
-        return "too short to tell"
-    return f"{100 * (predicted / result['real_ms'] - 1):+.0f}%" if result["real_ms"] else "no wait"
 
 
 if __name__ == "__main__":
