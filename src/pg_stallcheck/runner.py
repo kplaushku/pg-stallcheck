@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 import psycopg
+from pglast import ast
 from psycopg import errors
 
 from .errors import StallcheckError
@@ -37,6 +38,7 @@ class Outcome:
     locks: dict[str, str]
     seconds: float
     commits: int = 1
+    held_ms: float = 0
     wait_ms: float = 0
     waiting: str = ""
     broken: list[str] = field(default_factory=list)
@@ -84,7 +86,13 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
         locked = set().union(*(outcome.locks for outcome in outcomes))
         for statement in migration.alone:  # too short to observe on empty tables
             words = set(re.findall(r"\w+", statement.sql.lower()))
-            locked |= {relation.table for relation in run.known.values() if relation.name.lower() in words}
+            named = {relation.table for relation in run.known.values() if relation.name.lower() in words}
+            if not named and isinstance(statement.node, ast.CallStmt | ast.DoStmt):
+                raise StallcheckError(
+                    f"{statement.place}: this statement commits on its own, which hides the tables it locks. "
+                    "Name them in a comment inside it, as in CALL backfill() /* orders */;"
+                )
+            locked |= named
         left = {name: read_table(catalog, name) for name in locked}
     scratch.drop(database)
     return left
@@ -159,20 +167,22 @@ class Run:
             self.outcomes[number].gave_up = reason
 
     def run_transaction(self, session: psycopg.Connection, transaction: list[Statement]) -> None:
-        first, held = len(self.outcomes), {}
+        first, held, starts = len(self.outcomes), {}, []
         for statement in transaction:
             if self.traffic:
                 self.traffic.statement = len(self.outcomes)
-            started = time.perf_counter()
+            starts.append(time.perf_counter())
             try:
                 found, commits = self.execute(session, statement, only=len(transaction) == 1)
             except psycopg.Error as error:
                 raise StallcheckError(f"{statement.place}: {str(error).strip()}") from error
-            seconds = time.perf_counter() - started
+            seconds = time.perf_counter() - starts[-1]
             locks = strongest((self.known[oid].table, mode) for oid, mode in found if oid in self.known)
             added = {table: mode for table, mode in locks.items() if held.get(table) != mode}
             self.outcomes.append(Outcome(statement, first, added, seconds, commits))
             held = locks
+        for outcome, start in zip(self.outcomes[first:], starts, strict=True):
+            outcome.held_ms = (time.perf_counter() - start) * 1000
 
     def execute(
         self, session: psycopg.Connection, statement: Statement, only: bool
@@ -212,7 +222,8 @@ def strongest(locks: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 def drop_invalid_indexes(session: psycopg.Connection) -> str:
     session.rollback()
-    invalid = session.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid").fetchall()
+    leftovers = "SELECT oid::regclass::text FROM pg_class JOIN pg_index ON indexrelid = oid"
+    invalid = session.execute(f"{leftovers} WHERE NOT indisvalid AND relkind = 'i'").fetchall()
     for (index,) in invalid:
         session.execute(f"DROP INDEX CONCURRENTLY {index}")
     return "".join(f", leaving the invalid index {index} to drop before the next try" for (index,) in invalid)

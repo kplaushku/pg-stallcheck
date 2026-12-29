@@ -32,18 +32,27 @@ VALUES = {
 }
 
 
+PADDING = {
+    "bytea": "{} || convert_to(repeat('.', {}), 'UTF8')",
+    "character varying": "{} || repeat('.', {})",
+    "jsonb": "{} || jsonb_build_object('padding', repeat('.', {}))",
+    "text": "{} || repeat('.', {})",
+}
+
+
 class CannotGenerate(Exception):
     pass
 
 
-def fill(connection: psycopg.Connection, tables: list[Table], rows: dict[str, int]) -> None:
-    connection.execute("SET synchronous_commit = off; SET work_mem = '256MB'")
+def fill(connection: psycopg.Connection, tables: list[Table], rows: dict[str, int], widths: dict[str, int]) -> None:
+    connection.execute("SET work_mem = '256MB'")
     for table in tables:
         if count(connection, table.name):
             continue
         parents = {key.parent: count(connection, key.parent) for key in table.foreign_keys}
         try:
-            connection.execute(insert(table, rows[table.name], parents))
+            padding = widen(connection, table, rows[table.name], parents, widths.get(table.name, 0))
+            connection.execute(insert(table, rows[table.name], parents, padding))
         except (errors.IntegrityError, errors.DataError, CannotGenerate) as error:
             reason = error.diag.message_primary if isinstance(error, psycopg.Error) else error
             raise StallcheckError(
@@ -52,11 +61,26 @@ def fill(connection: psycopg.Connection, tables: list[Table], rows: dict[str, in
             ) from error
 
 
+def widen(
+    connection: psycopg.Connection, table: Table, rows: int, parents: dict[str, int], width: int
+) -> dict[str, int]:
+    taken = {name for key in table.unique_keys for name in key} | {n for key in table.foreign_keys for n in key.columns}
+    free = [column.name for column in table.columns if column.type in PADDING and column.name not in taken]
+    if not width or not free:
+        return {}
+    with connection.transaction(force_rollback=True):
+        connection.execute(insert(table, min(rows, 100), parents, {}))
+        narrow = connection.execute(f"SELECT avg(pg_column_size(t))::integer FROM {table.name} t").fetchone()[0]
+    # Without this the padding is compressed away.
+    connection.execute(f"ALTER TABLE {table.name} ALTER {quoted(free[-1:])} SET STORAGE EXTERNAL")
+    return {free[-1]: max(0, width - narrow)}
+
+
 def count(connection: psycopg.Connection, table: str) -> int:
     return connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
 
-def insert(table: Table, rows: int, parents: dict[str, int]) -> str:
+def insert(table: Table, rows: int, parents: dict[str, int], padding: dict[str, int]) -> str:
     numbers = distinct_numbers(table, parents)
     values: dict[str, str] = {}
     joins = []
@@ -78,6 +102,8 @@ def insert(table: Table, rows: int, parents: dict[str, int]) -> str:
         if not column.supplied and column.name not in values:
             number = numbers.get(column.name) or repeating(column, position + 100, rows)
             values[column.name] = value(column.type, column.labels, number)
+            if column.name in padding:
+                values[column.name] = PADDING[column.type].format(values[column.name], padding[column.name])
     for column in table.columns:
         if column.not_null and values.get(column.name) == "NULL":
             raise CannotGenerate(f"{column.name} is {column.type} NOT NULL, with no value to give it")

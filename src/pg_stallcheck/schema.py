@@ -87,11 +87,11 @@ def relations(connection: psycopg.Connection) -> dict[int, Relation]:
     return {row[0]: Relation(*row) for row in connection.execute(RELATIONS)}
 
 
-def table_name(connection: psycopg.Connection, name: str) -> str:
-    row = connection.execute("SELECT to_regclass(%s)::text", [name]).fetchone()
-    if row is None or row[0] is None:
-        raise StallcheckError(f"the schema has no table named {name}.")
-    return row[0]
+def table_name(connection: psycopg.Connection, name: tuple[str, ...]) -> str:
+    [found] = connection.execute("SELECT to_regclass(%s)::text", [sql.Identifier(*name).as_string()]).fetchone()
+    if not found:
+        raise StallcheckError(f"the schema has no table named {'.'.join(name)}.")
+    return found
 
 
 def read_table(connection: psycopg.Connection, name: str) -> Table:

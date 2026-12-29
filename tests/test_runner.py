@@ -1,11 +1,13 @@
+from types import SimpleNamespace
+
 import pytest
 
 from pg_stallcheck.errors import StallcheckError
 from pg_stallcheck.fill import fill
-from pg_stallcheck.runner import Migration, Reader, discover, measure
+from pg_stallcheck.runner import Migration, Reader, discover, drop_invalid_indexes, measure
 from pg_stallcheck.schema import with_parents
 from pg_stallcheck.sql import read_statements, transactions
-from pg_stallcheck.traffic import Job, behind, generated_jobs
+from pg_stallcheck.traffic import Job, Wait, behind, generated_jobs
 
 SCHEMA = """
 CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL, note text);
@@ -29,7 +31,7 @@ def check(scratch, tmp_path):
         later = discover(scratch, template, migration)
         with scratch.connect(template) as connection:
             tables = with_parents(connection, {"orders", "stock"}, later)
-            fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50})
+            fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50}, {})
             jobs = jobs or generated_jobs(connection, tables, text)
         return measure(scratch, template, migration, jobs, reader)
 
@@ -70,6 +72,7 @@ def test_a_loop_that_commits_after_every_batch_runs_as_it_would_in_production(ch
 def test_the_wait_is_charged_to_the_statement_that_took_the_lock_not_to_the_slow_one_after_it(check):
     begin, alter, sleep, commit = check("BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;")
     assert alter.wait_ms > 200
+    assert alter.held_ms > 280 > alter.seconds * 1000
     assert [begin.wait_ms, sleep.wait_ms, commit.wait_ms] == [0, 0, 0]
     assert sleep.locks == {}
 
@@ -93,6 +96,14 @@ def test_a_query_that_waits_behind_another_blocked_query_counts_too(check):
     assert update.wait_ms > 200
     assert behind(1, 3, {3: [2], 2: [1]})
     assert not behind(1, 3, {3: [2], 2: [3]})
+
+
+def test_the_length_of_a_wait_is_the_tighter_of_what_the_server_and_the_client_saw():
+    worker = SimpleNamespace(runs=[(0.0, 0.1), (1.0, 1.5), (1.6, 1.7), (2.0, 9.0)])
+    seen = {"waited": 300, "asked": 1.3, "answered": 1.31}
+    assert Wait(worker, 1, None, **seen, gone=1.6).ms == pytest.approx(500)
+    assert Wait(worker, 1, None, **seen, gone=1.33).ms == pytest.approx(320)
+    assert Wait(worker, 1, None, **seen).ms == pytest.approx(500)
 
 
 def test_queries_that_block_each_other_are_not_charged_to_the_migration(check):
@@ -143,6 +154,16 @@ def test_a_concurrent_index_build_that_gives_up_leaves_an_invalid_index_to_drop(
     assert index.wait_ms == 0
 
 
+def test_an_index_that_waits_for_its_partitions_is_not_mistaken_for_a_leftover(scratch):
+    with scratch.connect(scratch.create()) as session:
+        session.execute("CREATE TABLE events (day date) PARTITION BY RANGE (day)")
+        session.execute("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')")
+        session.execute("CREATE INDEX days ON ONLY events (day)")
+        assert session.execute("SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone() == (1,)
+        assert drop_invalid_indexes(session) == ""
+        assert session.execute("SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone() == (1,)
+
+
 def test_locks_on_an_index_belong_to_its_table_and_new_tables_do_not_count(check):
     drop, create, index = check("DROP INDEX orders_amount; CREATE TABLE fresh (id integer); CREATE INDEX ON fresh (id)")
     assert drop.locks == {"orders": "AccessExclusiveLock"}
@@ -159,6 +180,20 @@ def test_rows_already_satisfy_the_keys_that_the_migration_adds(check):
         {"stock"},
         {"orders"},
     ]
+
+
+def test_a_procedure_that_hides_its_tables_is_refused_until_they_are_named(scratch, tmp_path):
+    template = scratch.create()
+    with scratch.connect(template) as connection:
+        connection.execute(SCHEMA)
+        connection.execute("""CREATE PROCEDURE backfill() LANGUAGE plpgsql
+                              AS $$ BEGIN UPDATE orders SET note = 'x'; COMMIT; END $$""")
+    path = tmp_path / "migration.sql"
+    path.write_text("CALL backfill();")
+    with pytest.raises(StallcheckError, match=r"migration\.sql:1: .* hides the tables it locks"):
+        discover(scratch, template, Migration([transactions(read_statements(path))]))
+    path.write_text("CALL backfill() /* orders */;")
+    assert discover(scratch, template, Migration([transactions(read_statements(path))])).keys() == {"orders"}
 
 
 def test_a_statement_that_fails_is_reported_with_its_place(check):

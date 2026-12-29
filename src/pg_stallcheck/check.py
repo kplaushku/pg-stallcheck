@@ -9,12 +9,12 @@ from .errors import StallcheckError
 from .fill import fill
 from .predict import Scale
 from .runner import Migration, Outcome, Reader, discover, measure, strongest
-from .schema import Table, table_name, with_parents
+from .schema import Table, read_table, table_name, with_parents
 from .scratch import Scratch
 from .sql import Statement, read_statements, transactions
 from .traffic import Job, generated_jobs
 
-REPEATS = 3
+REPEATS = 5
 
 
 @dataclass(frozen=True)
@@ -67,20 +67,27 @@ def check(
     locked = discover(scratch, empty, migration)
     if not locked:
         return Report(scratch.version, budget_ms, Scale(1), {}, [])
-    with scratch.connect(empty) as connection:
-        tables = with_parents(connection, set(locked), locked)
-        production = read_counts(connection, counts, tables)
-    scale = Scale.choose(production, rows)
-    scale.check_budget(budget_ms, production)
     text = " ".join(path.read_text() for path in migrations)
-    sizes = []
-    for size in scale.rows(production):
-        database = create_filled(scratch, empty, tables, size, seed)
-        with scratch.connect(database) as connection:
-            busy = [table for table in tables if table.name in locked]
-            jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
-        sizes.append((database, jobs))
-    queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
+    while True:
+        with scratch.connect(empty) as connection:
+            tables = with_parents(connection, set(locked), locked)
+            production, widths = read_counts(connection, counts, tables)
+        scale = Scale.choose(production, rows)
+        scale.check_budget(budget_ms, production)
+        sizes = []
+        for size in scale.rows(production):
+            database = create_filled(scratch, empty, tables, size, widths, seed)
+            with scratch.connect(database) as connection:
+                busy = [table for table in tables if table.name in locked]
+                jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
+            sizes.append((database, jobs))
+        queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
+        # Triggers and loops can lock more tables once there are rows.
+        late = {table for outcome in queued for table in outcome.locks} - locked.keys()
+        if not late:
+            break
+        with scratch.connect(empty) as connection:
+            locked |= {name: read_table(connection, name) for name in late}
     passes = []
     for _ in range(2):
         # Alternate the sizes so that a slow spell affects both.
@@ -95,19 +102,19 @@ def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome
     results = []
     for number, behind in enumerate(queued):
         smalls, larges = ([outcomes[number] for outcomes in runs] for runs in zip(*passes, strict=True))
-        small_ms, large_ms = least(smalls), least(larges)
-        typical = next(outcome for outcome in larges if outcome.wait_ms in (large_ms, 0))
+        small_ms, large_ms = undisturbed(smalls), undisturbed(larges)
+        longest = max(larges, key=lambda run: run.wait_ms)
         runs = (*smalls, *larges)
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(
             Result(
-                statement=typical.statement,
+                statement=longest.statement,
                 locks=strongest(lock for run in runs for lock in run.locks.items()),
-                waiting=typical.waiting,
+                waiting=longest.waiting,
                 small_ms=small_ms,
                 large_ms=large_ms,
                 predicted_ms=max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),
-                outlived=typical.wait_ms > typical.seconds * 1000 + 50,
+                outlived=longest.wait_ms > longest.seconds * 1000 + 50,
                 broken=sorted({failure for run in runs for failure in run.broken}),
                 queued_ms=behind.wait_ms,
                 gave_up=behind.gave_up,
@@ -116,32 +123,39 @@ def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome
     return results
 
 
-def least(outcomes: list[Outcome]) -> float:
-    return min((outcome.wait_ms for outcome in outcomes if outcome.wait_ms), default=0)
+def undisturbed(runs: list[Outcome]) -> float:
+    return min(run.held_ms for run in runs) * max(min(1, run.wait_ms / run.held_ms) for run in runs)
 
 
-def read_counts(connection: psycopg.Connection, path: Path, tables: list[Table]) -> dict[str, int]:
+def read_counts(
+    connection: psycopg.Connection, path: Path, tables: list[Table]
+) -> tuple[dict[str, int], dict[str, int]]:
     try:
         given = tomllib.loads(path.read_text())
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise StallcheckError(f"cannot read {path}: {error}") from error
-    counts = {}
-    for name, count in flatten(given):
-        if type(count) is not int or count < 1:
-            raise StallcheckError(f"{path}: {name} must be a number of rows, at least 1, not {count!r}.")
-        counts[table_name(connection, name)] = count
-    if missing := [table.name for table in tables if table.name not in counts]:
+    rows, widths = {}, {}
+    for name, size in flatten(given):
+        size = size if isinstance(size, dict) else {"rows": size}
+        if any(type(number) is not int or number < 1 for number in size.values()):
+            raise StallcheckError(f"{path}: {'.'.join(name)} must have at least 1 row, as a whole number, not {size}.")
+        table = table_name(connection, name)
+        rows[table] = size["rows"]
+        if "bytes" in size:
+            widths[table] = size["bytes"]
+    if missing := [table.name for table in tables if table.name not in rows]:
         raise StallcheckError(
             f"{path} has no row count for {', '.join(missing)}. The migration locks them or needs their rows. "
             f"Add for example: {missing[0]} = 1_000_000"
         )
-    return {table.name: counts[table.name] for table in tables}
+    return {table.name: rows[table.name] for table in tables}, widths
 
 
-def flatten(table: dict, prefix: str = "") -> list[tuple[str, object]]:
+def flatten(table: dict, *prefix: str) -> list[tuple[tuple[str, ...], object]]:
     pairs = []
     for key, value in table.items():
-        pairs += flatten(value, f"{prefix}{key}.") if isinstance(value, dict) else [(prefix + key, value)]
+        nested = isinstance(value, dict) and value.keys() not in ({"rows"}, {"rows", "bytes"})
+        pairs += flatten(value, *prefix, key) if nested else [((*prefix, key), value)]
     return pairs
 
 
@@ -174,13 +188,15 @@ def create_schema(scratch: Scratch, paths: list[Path]) -> str:
     return database
 
 
-def create_filled(scratch: Scratch, schema: str, tables: list[Table], rows: dict[str, int], seed: Path | None) -> str:
+def create_filled(
+    scratch: Scratch, schema: str, tables: list[Table], rows: dict[str, int], widths: dict[str, int], seed: Path | None
+) -> str:
     database = scratch.create(schema)
     with scratch.connect_unlimited(database) as connection:
         if seed:
             connection.execute("CREATE TEMPORARY TABLE stallcheck_rows (name text, rows bigint)")
             connection.cursor().executemany("INSERT INTO stallcheck_rows VALUES (%s, %s)", list(rows.items()))
             load(connection, seed)
-        fill(connection, tables, rows)
+        fill(connection, tables, rows, widths)
         connection.execute("VACUUM ANALYZE")
     return database

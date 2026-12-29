@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from pg_stallcheck.check import Report, Result, extend
+from pg_stallcheck.check import Report, Result, extend, undisturbed
 from pg_stallcheck.predict import Scale
-from pg_stallcheck.report import as_json, duration, markdown, text
+from pg_stallcheck.report import as_json, duration, lock_names, markdown, text
 from pg_stallcheck.runner import Outcome
 from pg_stallcheck.sql import read_statements
 
@@ -27,18 +27,22 @@ def report(tmp_path):
 
 
 def test_text_lines_up_what_was_measured_predicted_and_queued(report):
-    lines = text(report).splitlines()
-    assert lines[0].startswith("PostgreSQL 18.7, budget 500 ms.")
-    assert lines[2:7] == [
+    heading, table, *_, verdict = text(report).split("\n\n")
+    assert heading.startswith("PostgreSQL 18.7, budget 500 ms.")
+    assert table.splitlines() == [
         "      50,000 rows  250,000 rows  5,000,000 rows  behind a reader  lock",
         "OVER        60 ms        300 ms           6.0 s            61 ms  SHARE on orders",
         "      CREATE INDEX i ON orders (a)",
         "OVER         2 ms          3 ms        < 119 ms            5.0 s  "
-        "ACCESS EXCLUSIVE on orders, SHARE ROW EXCLUSIVE on items",
+        "SHARE ROW EXCLUSIVE on items; ACCESS EXCLUSIVE on orders",
         "      ALTER TABLE orders ADD x integer DEFAULT 1 | 2",
     ]
-    assert lines[-1] == "Over budget."
-    assert "SELECT 1" not in text(report)
+    assert verdict == "Over budget."
+
+
+def test_tables_under_the_same_lock_are_listed_together():
+    locks = {"orders": "ShareRowExclusiveLock", "items": "AccessShareLock", "customers": "ShareRowExclusiveLock"}
+    assert lock_names(locks) == "SHARE ROW EXCLUSIVE on customers, orders; ACCESS SHARE on items"
 
 
 @pytest.mark.parametrize("form", [text, markdown])
@@ -46,7 +50,7 @@ def test_notes_say_what_to_do_where(report, form):
     notes = " ".join(form(report).split())
     assert "m.sql:1 blocks writes to orders. CREATE INDEX CONCURRENTLY, outside a transaction." in notes
     assert CREATE_INDEX in notes
-    assert "m.sql:2: behind the reader, lock timeout" in notes
+    assert "m.sql:2 gave up behind the reader: lock timeout." in notes
     assert 'm.sql:2: from here on this traffic fails, its waits are unknown: reads: no "a"' in notes
     assert "Behind a reader: SET lock_timeout below the budget" in notes
     assert LOCK_TIMEOUT in notes
@@ -74,20 +78,23 @@ def test_durations_are_short(ms, shown):
     assert duration(ms) == shown
 
 
-def test_the_least_disturbed_run_counts_but_a_run_that_saw_nothing_does_not():
-    result = extended([12, 90, 0], [60, 0, 52])
-    assert (result.small_ms, result.large_ms) == (12, 52)
+def test_the_length_comes_from_the_shortest_hold_and_the_share_from_the_promptest_query():
+    slow_machine, late_query = run(held=90, wait=90), run(held=60, wait=1)
+    assert undisturbed([run(held=50, wait=48), slow_machine, late_query]) == pytest.approx(50)
+    assert undisturbed([late_query, run(held=60, wait=57)]) == pytest.approx(57)
+    assert undisturbed([run(held=50, wait=0), run(held=60, wait=60)]) == 50
+    assert undisturbed([run(held=50, wait=0), run(held=60, wait=0)]) == 0
 
 
 def test_batches_are_not_extended_because_they_do_not_grow_with_the_table():
-    assert extended([30], [70], commits=(26, 126)).predicted_ms == 70
-    assert extended([30], [70], commits=(3, 3)).predicted_ms == pytest.approx(1020)
+    assert predicted(run(held=300, wait=30, commits=26), run(held=1500, wait=70, commits=126)) == 70
+    assert predicted(run(held=300, wait=30, commits=3), run(held=1500, wait=70, commits=3)) == pytest.approx(1020)
 
 
-def extended(small, large, commits=(1, 1)):
-    passes = [
-        [[Outcome(None, 0, {}, 0.01, commit, wait)] for commit, wait in zip(commits, waits, strict=True)]
-        for waits in zip(small, large, strict=True)
-    ]
-    [result] = extend(Scale(0.05), passes, [Outcome(None, 0, {}, 0)])
-    return result
+def run(held, wait, commits=1):
+    return Outcome(None, 0, {}, held / 1000, commits, held_ms=held, wait_ms=wait)
+
+
+def predicted(small, large):
+    [result] = extend(Scale(0.05), [[[small], [large]]], [run(held=1, wait=0)])
+    return result.predicted_ms
