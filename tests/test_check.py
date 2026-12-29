@@ -39,6 +39,16 @@ def test_the_seed_goes_first_and_the_generator_does_the_rest(scratch, files):
         assert counts.fetchone() == (300, pytest.approx(290, abs=10), 1000)
 
 
+def test_no_statement_pays_for_the_first_reading_of_the_rows(scratch, files):
+    schema = create_schema(scratch, files(schema="CREATE TABLE t (id bigserial PRIMARY KEY, note text)"))
+    with scratch.connect(schema) as connection:
+        tables = with_parents(connection, {"t"}, {})
+    with scratch.connect(create_filled(scratch, schema, tables, {"t": 20_000}, {}, None)) as connection:
+        query = "SELECT relallvisible, relpages FROM pg_class WHERE relname = 't'"
+        visible, pages = connection.execute(query).fetchone()
+    assert visible == pages > 100
+
+
 def test_earlier_migrations_run_in_order_and_may_build_indexes_concurrently(scratch, files):
     paths = files(
         first="SET search_path = ''; CREATE TABLE public.t (x integer);", second="CREATE INDEX CONCURRENTLY i ON t (x);"

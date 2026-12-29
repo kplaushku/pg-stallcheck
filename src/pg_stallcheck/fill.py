@@ -45,7 +45,7 @@ class CannotGenerate(Exception):
 
 
 def fill(connection: psycopg.Connection, tables: list[Table], rows: dict[str, int], widths: dict[str, int]) -> None:
-    connection.execute("SET synchronous_commit = off; SET work_mem = '256MB'")
+    connection.execute("SET work_mem = '256MB'")
     for table in tables:
         if count(connection, table.name):
             continue
