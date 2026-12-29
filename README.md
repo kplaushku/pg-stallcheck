@@ -112,28 +112,28 @@ A wait is assigned to the statement that took the lock. The design decisions are
 ## Benchmark
 
 `uv run bench/operations.py` predicts 14 operations from 50,000 and 250,000 rows and then runs them on 5,000,000 rows.
-Median of three rounds:
+Median of four rounds, the last one on a busier machine:
 
 | Operation | Predicted | Measured | Error per round |
 | --- | ---: | ---: | --- |
 | add column, constant default | < 119 ms | 1 ms | below resolution |
 | drop column | < 119 ms | 1 ms | below resolution |
-| add column, computed default | 3.9 s | 5.6 s | -39%, -28%, -25% |
-| add stored generated column | 2.0 s | 2.9 s | -27%, -36%, -36% |
-| change integer to bigint | 1.9 s | 2.8 s | -23%, -32%, -41% |
-| set not null | 176 ms | 200 ms | -9%, -12%, +7% |
-| add check | 152 ms | 122 ms | +28%, +24%, +15% |
-| add foreign key | 270 ms | 406 ms | -21%, -5%, -34% |
-| add unique constraint | 2.0 s | 4.3 s | -51%, -53%, -54% |
-| create index on bigint | 687 ms | 625 ms | +47%, +2%, +25% |
-| create index on text | 2.8 s | 5.3 s | -38%, -50%, -47% |
-| create gin index on jsonb | 31.6 s | 29.7 s | +0%, +8%, +6% |
-| update every row | 9.3 s | 14.1 s | -27%, -41%, -28% |
+| add column, computed default | 4.0 s | 6.0 s | -39%, -28%, -25%, -49% |
+| add stored generated column | 2.0 s | 3.0 s | -27%, -36%, -36%, -50% |
+| change integer to bigint | 1.9 s | 2.9 s | -23%, -32%, -41%, -39% |
+| set not null | 179 ms | 186 ms | -9%, -12%, +7%, +27% |
+| add check | 152 ms | 126 ms | +28%, +24%, +15%, +11% |
+| add foreign key | 276 ms | 408 ms | -21%, -5%, -34%, -38% |
+| add unique constraint | 2.0 s | 4.4 s | -51%, -53%, -54%, -53% |
+| create index on bigint | 682 ms | 617 ms | +47%, +2%, +25%, +11% |
+| create index on text | 2.6 s | 5.1 s | -38%, -50%, -47%, -56% |
+| create gin index on jsonb | 30.7 s | 29.7 s | +0%, +8%, +6%, -16% |
+| update every row | 9.1 s | 14.5 s | -27%, -41%, -28%, -46% |
 | create index concurrently | < 119 ms | 0 ms | below resolution |
 
-- The predictions are between 0.46 and 1.47 times the measured wait, with an average error of 28%.
-- With a budget of 500 ms, 41 of 42 verdicts are correct. With 4 seconds it is 34 of 42, because the prediction was too
-  low in the other 8.
+- The predictions are between 0.44 and 1.47 times the measured wait, with an average error of 30%.
+- With a budget of 500 ms, 55 of 56 verdicts are correct. With 4 seconds it is 44 of 56, because the prediction was too
+  low in the other 12.
 - Indexes and unique constraints on text and statements that rewrite the table are predicted too low. If a result is close
   to the budget, treat it as over the budget.
 
