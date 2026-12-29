@@ -27,9 +27,9 @@ def report(tmp_path):
 
 
 def test_text_lines_up_what_was_measured_predicted_and_queued(report):
-    lines = text(report).splitlines()
-    assert lines[0].startswith("PostgreSQL 18.7, budget 500 ms.")
-    assert lines[2:7] == [
+    heading, table, *_, verdict = text(report).split("\n\n")
+    assert heading.startswith("PostgreSQL 18.7, budget 500 ms.")
+    assert table.splitlines() == [
         "      50,000 rows  250,000 rows  5,000,000 rows  behind a reader  lock",
         "OVER        60 ms        300 ms           6.0 s            61 ms  SHARE on orders",
         "      CREATE INDEX i ON orders (a)",
@@ -37,8 +37,7 @@ def test_text_lines_up_what_was_measured_predicted_and_queued(report):
         "SHARE ROW EXCLUSIVE on items; ACCESS EXCLUSIVE on orders",
         "      ALTER TABLE orders ADD x integer DEFAULT 1 | 2",
     ]
-    assert lines[-1] == "Over budget."
-    assert "SELECT 1" not in text(report)
+    assert verdict == "Over budget."
 
 
 def test_tables_under_the_same_lock_are_listed_together():

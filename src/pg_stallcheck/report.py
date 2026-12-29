@@ -52,15 +52,16 @@ def table(report: Report) -> list[list[str]]:
 
 
 def notes(report: Report) -> list[str]:
-    lines = []
+    lines, stopped = [], {}
     for result in report.results:
         place = result.statement.place
         if report.over(result):
             advice = safer(result.statement, result.outlived)
             lines.append(f"{place} blocks {result.waiting}." + (f" {advice[0]} {MANUAL}{advice[1]}" if advice else ""))
         if result.gave_up:
-            lines.append(f"{place} gave up behind the reader: {result.gave_up}.")
+            stopped.setdefault(result.gave_up, []).append(place)
         lines += [f"{place}: from here on this traffic fails, its waits are unknown: {line}" for line in result.broken]
+    lines += [f"{', '.join(places)} gave up behind the reader: {reason}." for reason, places in stopped.items()]
     if any(map(report.queue_over, report.results)):
         lines.append(f"Behind a reader: {TIMEOUT[0]} {MANUAL}{TIMEOUT[1]}")
     return lines
@@ -72,14 +73,17 @@ def text(report: Report) -> str:
     header, *rows = table(report)
     widths = [4, *(max(map(len, column)) for column in list(zip(header, *rows, strict=True))[1:5])]
 
-    def line(cells: list[str]) -> str:
+    def aligned(cells: list[str]) -> str:
         return "  ".join([*map(str.rjust, cells, widths), cells[5]])
 
-    lines = [heading(report), "", line(header)]
+    lines = [aligned(header)]
     for row in rows:
-        lines += [line(row), f"      {row[6]}"]
-    wrapped = [textwrap.fill(note, 116, break_long_words=False, break_on_hyphens=False) for note in notes(report)]
-    return "\n\n".join(["\n".join(lines), *wrapped, "Over budget." if report.failed else "Within budget."])
+        lines += [aligned(row), f"      {row[6]}"]
+    paragraphs = [
+        textwrap.fill(paragraph, 116, break_long_words=False, break_on_hyphens=False)
+        for paragraph in (heading(report), *notes(report), "Over budget." if report.failed else "Within budget.")
+    ]
+    return "\n\n".join([paragraphs[0], "\n".join(lines), *paragraphs[1:]])
 
 
 def markdown(report: Report) -> str:
