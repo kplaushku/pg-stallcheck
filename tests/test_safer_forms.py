@@ -7,7 +7,8 @@ from pg_stallcheck import cli
 SCHEMA = """
 CREATE TABLE customers (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL,
-    amount integer NOT NULL, number text NOT NULL, note text);
+    amount integer NOT NULL, number text NOT NULL, note text,
+    street text, city text, region text, country text, phone text, email text);
 """
 TIMEOUT = "SET lock_timeout = '150ms';"
 BATCHES = (
