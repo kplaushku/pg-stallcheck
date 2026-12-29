@@ -140,6 +140,8 @@ def other_models(results: dict[str, list[dict]]) -> str:
     told = [
         result for _, rounds in in_order(results) for result in rounds if result["real_ms"] >= result["resolution_ms"]
     ]
+    if not told:
+        return "\n".join(lines) + "\n"
     sizes = [mean(abs(model(result) / result["real_ms"] - 1) for result in told) for model in models.values()]
     return "\n".join([*lines, f"| average size | {' | '.join(f'{100 * size:.0f}%' for size in sizes)} |"]) + "\n"
 
