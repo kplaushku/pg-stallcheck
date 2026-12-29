@@ -60,7 +60,11 @@ def main(names: list[str]) -> None:
             results[name] = compare(scratch, schema, files, jobs)
             print(f"{name}: {results[name]}", flush=True)
             RESULTS.write_text(json.dumps(results, indent=1) + "\n")
-    print(f"\n{table(results)}\n{other_models(results)}")
+    tables = (
+        f"{table(results)}\nThe error when the same two waits are extended in other ways:\n\n{other_models(results)}"
+    )
+    RESULTS.with_suffix(".md").write_text(tables)
+    print(f"\n{tables}")
 
 
 def build_big_table(scratch: Scratch, schema: str, migration: Path) -> list[Job]:
@@ -117,10 +121,15 @@ def table(results: dict[str, dict]) -> str:
 def other_models(results: dict[str, dict]) -> str:
     lines = ["| operation | line | proportional | n log n |", "|---|--:|--:|--:|"]
     small, large, production = (share * log2(share * PRODUCTION["orders"]) for share in (0.01, 0.05, 1))
+    sizes = []
     for name, result in in_order(results):
         growth = max(0, result["large_ms"] - result["small_ms"]) / (large - small)
         models = result["predicted_ms"], result["large_ms"] / 0.05, result["large_ms"] + growth * (production - large)
         lines.append(f"| {' | '.join([name, *(error(predicted, result) for predicted in models)])} |")
+        if result["real_ms"] >= result["resolution_ms"]:
+            sizes.append([abs(predicted / result["real_ms"] - 1) for predicted in models])
+    means = [f"{100 * sum(column) / len(sizes):.0f}%" for column in zip(*sizes, strict=True)]
+    lines.append(f"| average, ignoring the sign and what is too short to tell | {' | '.join(means)} |")
     return "\n".join(lines) + "\n"
 
 

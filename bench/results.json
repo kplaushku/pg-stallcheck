@@ -1,0 +1,198 @@
+{
+ "add column, constant default": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 5.3,
+  "large_ms": 7.5,
+  "predicted_ms": 58.4,
+  "resolution_ms": 118.8,
+  "real_ms": 1.5,
+  "real_runs_ms": [
+   1.5,
+   1.7,
+   1.7
+  ]
+ },
+ "drop column": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 1.1,
+  "large_ms": 1.5,
+  "predicted_ms": 10.4,
+  "resolution_ms": 118.8,
+  "real_ms": 3.6,
+  "real_runs_ms": [
+   3.6,
+   0,
+   0
+  ]
+ },
+ "add column, computed default": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 58.2,
+  "large_ms": 220.7,
+  "predicted_ms": 4077.9,
+  "resolution_ms": 118.8,
+  "real_ms": 6533.7,
+  "real_runs_ms": [
+   7100.5,
+   6576.4,
+   6533.7
+  ]
+ },
+ "add stored generated column": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 39.6,
+  "large_ms": 218.2,
+  "predicted_ms": 4461.1,
+  "resolution_ms": 118.8,
+  "real_ms": 3760.2,
+  "real_runs_ms": [
+   4729.0,
+   3767.5,
+   3760.2
+  ]
+ },
+ "change integer to bigint": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 35.2,
+  "large_ms": 152.4,
+  "predicted_ms": 2934.1,
+  "resolution_ms": 118.8,
+  "real_ms": 2653.8,
+  "real_runs_ms": [
+   3115.6,
+   3136.8,
+   2653.8
+  ]
+ },
+ "set not null": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 4.2,
+  "large_ms": 17.0,
+  "predicted_ms": 319.2,
+  "resolution_ms": 118.8,
+  "real_ms": 319.2,
+  "real_runs_ms": [
+   319.2,
+   360.8,
+   323.3
+  ]
+ },
+ "add check": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 4.9,
+  "large_ms": 12.8,
+  "predicted_ms": 202.0,
+  "resolution_ms": 118.8,
+  "real_ms": 190.7,
+  "real_runs_ms": [
+   299.2,
+   190.7,
+   219.7
+  ]
+ },
+ "add foreign key": {
+  "postgres": "18.7",
+  "lock": "SHARE ROW EXCLUSIVE on customers, orders",
+  "small_ms": 5.8,
+  "large_ms": 23.8,
+  "predicted_ms": 451.6,
+  "resolution_ms": 118.8,
+  "real_ms": 496.2,
+  "real_runs_ms": [
+   525.7,
+   644.5,
+   496.2
+  ]
+ },
+ "add unique constraint": {
+  "postgres": "18.7",
+  "lock": "ACCESS EXCLUSIVE on orders",
+  "small_ms": 35.3,
+  "large_ms": 125.3,
+  "predicted_ms": 2262.6,
+  "resolution_ms": 118.8,
+  "real_ms": 4031.5,
+  "real_runs_ms": [
+   5132.3,
+   4256.8,
+   4031.5
+  ]
+ },
+ "create index on bigint": {
+  "postgres": "18.7",
+  "lock": "SHARE on orders",
+  "small_ms": 11.3,
+  "large_ms": 38.9,
+  "predicted_ms": 695.1,
+  "resolution_ms": 118.8,
+  "real_ms": 795.4,
+  "real_runs_ms": [
+   912.8,
+   831.7,
+   795.4
+  ]
+ },
+ "create index on text": {
+  "postgres": "18.7",
+  "lock": "SHARE on orders",
+  "small_ms": 33.1,
+  "large_ms": 121.8,
+  "predicted_ms": 2229.2,
+  "resolution_ms": 118.8,
+  "real_ms": 4718.7,
+  "real_runs_ms": [
+   4718.7,
+   7765.6,
+   7244.1
+  ]
+ },
+ "create gin index on jsonb": {
+  "postgres": "18.7",
+  "lock": "SHARE on orders",
+  "small_ms": 56.0,
+  "large_ms": 1190.4,
+  "predicted_ms": 28132.6,
+  "resolution_ms": 118.8,
+  "real_ms": 31062.5,
+  "real_runs_ms": [
+   33479.3,
+   37393.0,
+   31062.5
+  ]
+ },
+ "update every row": {
+  "postgres": "18.7",
+  "lock": "ROW EXCLUSIVE on orders",
+  "small_ms": 63.5,
+  "large_ms": 430.8,
+  "predicted_ms": 9155.6,
+  "resolution_ms": 118.8,
+  "real_ms": 14729.3,
+  "real_runs_ms": [
+   16055.7,
+   17645.3,
+   14729.3
+  ]
+ },
+ "create index concurrently": {
+  "postgres": "18.7",
+  "lock": "SHARE UPDATE EXCLUSIVE on orders",
+  "small_ms": 0,
+  "large_ms": 0,
+  "predicted_ms": 0.0,
+  "resolution_ms": 118.8,
+  "real_ms": 0,
+  "real_runs_ms": [
+   0,
+   0,
+   0
+  ]
+ }
+}
