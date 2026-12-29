@@ -212,7 +212,8 @@ def strongest(locks: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 def drop_invalid_indexes(session: psycopg.Connection) -> str:
     session.rollback()
-    invalid = session.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid").fetchall()
+    leftovers = "SELECT oid::regclass::text FROM pg_class JOIN pg_index ON indexrelid = oid"
+    invalid = session.execute(f"{leftovers} WHERE NOT indisvalid AND relkind = 'i'").fetchall()
     for (index,) in invalid:
         session.execute(f"DROP INDEX CONCURRENTLY {index}")
     return "".join(f", leaving the invalid index {index} to drop before the next try" for (index,) in invalid)

@@ -134,8 +134,10 @@ class Traffic:
     @contextmanager
     def spy(self) -> Iterator[set[tuple[int, str]]]:
         self._spied = locks = set()
-        yield locks
-        self._spied = None
+        try:
+            yield locks
+        finally:
+            self._spied = None
 
     def _watch(self) -> None:
         open_waits: dict[tuple[int, str], Wait] = {}

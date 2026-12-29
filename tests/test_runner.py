@@ -4,7 +4,7 @@ import pytest
 
 from pg_stallcheck.errors import StallcheckError
 from pg_stallcheck.fill import fill
-from pg_stallcheck.runner import Migration, Reader, discover, measure
+from pg_stallcheck.runner import Migration, Reader, discover, drop_invalid_indexes, measure
 from pg_stallcheck.schema import with_parents
 from pg_stallcheck.sql import read_statements, transactions
 from pg_stallcheck.traffic import Job, Wait, behind, generated_jobs
@@ -151,6 +151,16 @@ def test_a_concurrent_index_build_that_gives_up_leaves_an_invalid_index_to_drop(
     )
     assert index.gave_up.endswith("leaving the invalid index orders_note to drop before the next try")
     assert index.wait_ms == 0
+
+
+def test_an_index_that_waits_for_its_partitions_is_not_mistaken_for_a_leftover(scratch):
+    with scratch.connect(scratch.create()) as session:
+        session.execute("CREATE TABLE events (day date) PARTITION BY RANGE (day)")
+        session.execute("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')")
+        session.execute("CREATE INDEX days ON ONLY events (day)")
+        assert session.execute("SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone() == (1,)
+        assert drop_invalid_indexes(session) == ""
+        assert session.execute("SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone() == (1,)
 
 
 def test_locks_on_an_index_belong_to_its_table_and_new_tables_do_not_count(check):

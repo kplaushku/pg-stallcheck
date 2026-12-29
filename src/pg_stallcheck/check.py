@@ -1,5 +1,6 @@
 import tomllib
 from dataclasses import dataclass
+from math import inf
 from pathlib import Path
 
 import psycopg
@@ -96,7 +97,7 @@ def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome
     for number, behind in enumerate(queued):
         smalls, larges = ([outcomes[number] for outcomes in runs] for runs in zip(*passes, strict=True))
         small_ms, large_ms = least(smalls), least(larges)
-        typical = next(outcome for outcome in larges if outcome.wait_ms in (large_ms, 0))
+        typical = min(larges, key=lambda outcome: outcome.wait_ms or inf)
         runs = (*smalls, *larges)
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(

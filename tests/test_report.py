@@ -80,8 +80,8 @@ def test_durations_are_short(ms, shown):
 
 
 def test_the_least_disturbed_run_counts_but_a_run_that_saw_nothing_does_not():
-    result = extended([12, 90, 0], [60, 0, 52])
-    assert (result.small_ms, result.large_ms) == (12, 52)
+    result = extended([12, 90, 0], [0, 60, 52])
+    assert (result.small_ms, result.large_ms, result.waiting) == (12, 52, "waited 52")
 
 
 def test_batches_are_not_extended_because_they_do_not_grow_with_the_table():
@@ -91,7 +91,10 @@ def test_batches_are_not_extended_because_they_do_not_grow_with_the_table():
 
 def extended(small, large, commits=(1, 1)):
     passes = [
-        [[Outcome(None, 0, {}, 0.01, commit, wait)] for commit, wait in zip(commits, waits, strict=True)]
+        [
+            [Outcome(None, 0, {}, 0.01, n, wait, wait and f"waited {wait}")]
+            for n, wait in zip(commits, waits, strict=True)
+        ]
         for waits in zip(small, large, strict=True)
     ]
     [result] = extend(Scale(0.05), passes, [Outcome(None, 0, {}, 0)])
