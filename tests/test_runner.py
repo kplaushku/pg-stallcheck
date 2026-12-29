@@ -71,6 +71,14 @@ def test_loop_that_commits_after_every_batch(check):
     assert batches.wait_ms < 200
 
 
+def test_the_longest_of_several_waits_counts(check):
+    [batches] = check("""DO $$ BEGIN
+        UPDATE orders SET note = 'x'; PERFORM pg_sleep(0.3); COMMIT;
+        UPDATE orders SET note = 'y'; PERFORM pg_sleep(0.05); COMMIT;
+    END $$""")
+    assert batches.wait_ms > 200
+
+
 def test_wait_is_attributed_to_the_statement_that_took_the_lock(check):
     begin, alter, sleep, commit = check("BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;")
     assert alter.wait_ms > 200

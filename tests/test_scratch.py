@@ -14,11 +14,12 @@ def test_databases_are_dropped_after_a_failure(dsn):
     before = databases(dsn)
     with pytest.raises(RuntimeError), Scratch(dsn) as scratch:
         name = scratch.create()
-        scratch.connect(name).execute("CREATE TABLE kept_open ()")
+        still_open = scratch.connect(name)
         assert databases(dsn) - before == {name}
         assert name.startswith(PREFIX)
         raise RuntimeError
     assert databases(dsn) == before
+    still_open.close()
 
 
 def test_create_from_a_template(scratch):

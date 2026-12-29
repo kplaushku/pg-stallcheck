@@ -3,6 +3,7 @@ import json
 import pytest
 
 from pg_stallcheck import cli
+from pg_stallcheck.runner import measure
 
 SCHEMA = "CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL CHECK (amount > 0), note text);"
 HOLDS_THE_LOCK = "SET lock_timeout = '100ms'; BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
@@ -45,6 +46,15 @@ def test_exit_code_depends_on_the_budget(stallcheck):
     code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "1s")
     assert code == 0
     assert out.endswith("Within budget.\n")
+
+
+def test_results_over_the_budget_are_confirmed_with_more_runs(stallcheck, monkeypatch):
+    runs = []
+    monkeypatch.setattr("pg_stallcheck.check.measure", lambda *args: runs.append(args) or measure(*args))
+    stallcheck(HOLDS_THE_LOCK, "--budget", "1s")
+    within = len(runs)
+    stallcheck(HOLDS_THE_LOCK, "--budget", "200ms")
+    assert (within, len(runs) - within) == (5, 9)
 
 
 def test_single_transaction_holds_the_lock_until_the_end(stallcheck):
