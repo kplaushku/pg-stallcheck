@@ -130,7 +130,7 @@ class Traffic:
         for connection in (self._connection, *(worker.connection for worker in self.workers.values())):
             connection.close()
         if self._watch_error:
-            raise StallcheckError(f"lost sight of the locks, so waits may be missing: {self._watch_error}")
+            raise StallcheckError(f"polling the locks failed, waits may be missing: {self._watch_error}")
 
     @contextmanager
     def record_locks(self) -> Iterator[set[tuple[int, str]]]:

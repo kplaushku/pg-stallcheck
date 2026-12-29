@@ -39,6 +39,6 @@ class Scale:
             return
         needed = NOISE_MS / (NOISE_MS + budget_ms * (1 - 1 / SIZE_RATIO)) * max(production.values())
         raise StallcheckError(
-            f"at these sizes a prediction is only good to {self.resolution_ms:.0f} ms, coarser than the budget of "
-            f"{budget_ms:g} ms. Use --rows {round(needed + 0.5):_} or more."
+            f"the prediction has a resolution of {self.resolution_ms:.0f} ms, above the budget of {budget_ms:g} ms. "
+            f"Use --rows {round(needed + 0.5):_} or more."
         )

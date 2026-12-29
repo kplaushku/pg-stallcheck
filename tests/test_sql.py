@@ -50,8 +50,8 @@ def test_open_transaction_is_an_error(read):
     [
         ("SELECT 1;\nALTER TABEL x;", r"migration\.sql:2: syntax error at or near \"TABEL\"$"),
         ("SELECT 1;\n\\i other.sql", r"migration\.sql:2: .*psql commands"),
-        ("CREATE ROLE app;", r"migration\.sql:1: this statement changes the whole server"),
-        ("ALTER SYSTEM SET wal_level = logical;", "changes the whole server"),
+        ("CREATE ROLE app;", r"migration\.sql:1: this statement affects the whole server"),
+        ("ALTER SYSTEM SET wal_level = logical;", "affects the whole server"),
     ],
 )
 def test_unsupported_statements_are_refused(read, text, message):

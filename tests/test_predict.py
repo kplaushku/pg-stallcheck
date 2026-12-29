@@ -41,8 +41,6 @@ def test_budget_below_the_resolution_is_refused():
     scale = Scale.choose(production, None)
     assert scale.resolution_ms == pytest.approx(118.75)
     scale.check_budget(119, production)
-    with pytest.raises(
-        StallcheckError, match=r"only good to 119 ms, coarser than the budget of 50 ms\. Use --rows 555_556"
-    ):
+    with pytest.raises(StallcheckError, match=r"resolution of 119 ms, above the budget of 50 ms\. Use --rows 555_556"):
         scale.check_budget(50, production)
     Scale.choose(production, 555_556).check_budget(50, production)

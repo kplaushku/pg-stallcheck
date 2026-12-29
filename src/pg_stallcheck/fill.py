@@ -58,7 +58,7 @@ def fill(connection: psycopg.Connection, tables: list[Table], rows: dict[str, in
             reason = error.diag.message_primary if isinstance(error, psycopg.Error) else error
             raise StallcheckError(
                 f"cannot generate {rows[table.name]:,} rows for {table.name}: {reason}. "
-                "Insert them in a file of your own and pass it with --seed."
+                "Provide the rows in a file and pass it with --seed."
             ) from error
 
 

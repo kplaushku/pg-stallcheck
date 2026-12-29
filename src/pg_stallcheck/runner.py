@@ -79,9 +79,7 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
         try:
             outcomes = run.play(scratch, database)
         except StallcheckError as error:
-            raise StallcheckError(
-                f"{error}\nThis was the first run, on empty tables, as in any new environment."
-            ) from error
+            raise StallcheckError(f"{error}\nThe migration fails on empty tables.") from error
         locked = set().union(*(outcome.locks for outcome in outcomes))
         # Their locks on empty tables are too short to observe.
         for statement in migration.outside_transaction:
@@ -89,8 +87,8 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
             named = {relation.table for relation in run.known.values() if relation.name.lower() in words}
             if not named and isinstance(statement.node, ast.CallStmt | ast.DoStmt):
                 raise StallcheckError(
-                    f"{statement.place}: this statement commits on its own, which hides the tables it locks. "
-                    "Name them in a comment inside it, as in CALL backfill() /* orders */;"
+                    f"{statement.place}: this statement commits by itself, which hides the tables it locks. "
+                    "Name them in a comment: CALL backfill() /* orders */;"
                 )
             locked |= named
         left = {name: read_table(catalog, name) for name in locked}
@@ -111,7 +109,7 @@ def measure(
     except StallcheckError as error:
         if isinstance(error.__cause__, errors.IntegrityError | errors.DataError):
             raise StallcheckError(
-                f"{error}\nIt worked on empty tables, so the generated rows are the reason. Pass others with --seed."
+                f"{error}\nThe migration works on empty tables, not on the generated rows. Provide rows with --seed."
             ) from error
         raise
     for wait in traffic.waits:
@@ -160,7 +158,7 @@ class Run:
                 if not isinstance(error.__cause__, errors.LockNotAvailable | errors.QueryCanceled):
                     raise
                 if attempt == ATTEMPTS - 1:
-                    raise StallcheckError(f"{error}, {ATTEMPTS} times in a row behind your traffic.") from error
+                    raise StallcheckError(f"{error}, after {ATTEMPTS} attempts.") from error
                 gave_up[len(self.outcomes)] = str(error.__cause__) + drop_invalid_indexes(session)
                 del self.outcomes[first:]
         for number, reason in gave_up.items():

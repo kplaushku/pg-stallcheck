@@ -122,7 +122,11 @@ def test_migration_without_locks_passes(stallcheck):
             {"traffic": "SELECT nope"},
             "the traffic fails before the migration starts",
         ),
-        ("ALTER TABLE orders ALTER note TYPE integer USING note::integer", {}, "It worked on empty tables"),
+        (
+            "ALTER TABLE orders ALTER note TYPE integer USING note::integer",
+            {},
+            "works on empty tables, not on",
+        ),
     ],
 )
 def test_errors_exit_with_2(stallcheck, migration, files, message):
