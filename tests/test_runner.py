@@ -72,6 +72,7 @@ def test_a_loop_that_commits_after_every_batch_runs_as_it_would_in_production(ch
 def test_the_wait_is_charged_to_the_statement_that_took_the_lock_not_to_the_slow_one_after_it(check):
     begin, alter, sleep, commit = check("BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;")
     assert alter.wait_ms > 200
+    assert alter.held_ms > 280 > alter.seconds * 1000
     assert [begin.wait_ms, sleep.wait_ms, commit.wait_ms] == [0, 0, 0]
     assert sleep.locks == {}
 

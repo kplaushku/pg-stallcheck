@@ -6,7 +6,7 @@ from pathlib import Path
 
 import psycopg
 
-from pg_stallcheck.check import REPEATS, check, create_filled, create_schema, least, read_migration
+from pg_stallcheck.check import REPEATS, check, create_filled, create_schema, read_migration, undisturbed
 from pg_stallcheck.report import duration, lock_names
 from pg_stallcheck.runner import discover, measure
 from pg_stallcheck.schema import with_parents
@@ -100,7 +100,7 @@ def compare(scratch: Scratch, schema: str, files: dict[str, Path], jobs: list[Jo
         "large_ms": round(result.large_ms, 1),
         "predicted_ms": round(result.predicted_ms, 1),
         "resolution_ms": round(report.scale.resolution_ms, 1),
-        "real_ms": round(least(runs), 1),
+        "real_ms": round(undisturbed(runs), 1),
         "real_runs_ms": [round(run.wait_ms, 1) for run in runs],
     }
 

@@ -1,6 +1,5 @@
 import tomllib
 from dataclasses import dataclass
-from math import inf
 from pathlib import Path
 
 import psycopg
@@ -103,19 +102,19 @@ def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome
     results = []
     for number, behind in enumerate(queued):
         smalls, larges = ([outcomes[number] for outcomes in runs] for runs in zip(*passes, strict=True))
-        small_ms, large_ms = least(smalls), least(larges)
-        typical = min(larges, key=lambda outcome: outcome.wait_ms or inf)
+        small_ms, large_ms = undisturbed(smalls), undisturbed(larges)
+        longest = max(larges, key=lambda run: run.wait_ms)
         runs = (*smalls, *larges)
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(
             Result(
-                statement=typical.statement,
+                statement=longest.statement,
                 locks=strongest(lock for run in runs for lock in run.locks.items()),
-                waiting=typical.waiting,
+                waiting=longest.waiting,
                 small_ms=small_ms,
                 large_ms=large_ms,
                 predicted_ms=max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),
-                outlived=typical.wait_ms > typical.seconds * 1000 + 50,
+                outlived=longest.wait_ms > longest.seconds * 1000 + 50,
                 broken=sorted({failure for run in runs for failure in run.broken}),
                 queued_ms=behind.wait_ms,
                 gave_up=behind.gave_up,
@@ -124,8 +123,8 @@ def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome
     return results
 
 
-def least(outcomes: list[Outcome]) -> float:
-    return min((outcome.wait_ms for outcome in outcomes if outcome.wait_ms), default=0)
+def undisturbed(runs: list[Outcome]) -> float:
+    return min(run.held_ms for run in runs) * max(min(1, run.wait_ms / run.held_ms) for run in runs)
 
 
 def read_counts(

@@ -38,6 +38,7 @@ class Outcome:
     locks: dict[str, str]
     seconds: float
     commits: int = 1
+    held_ms: float = 0
     wait_ms: float = 0
     waiting: str = ""
     broken: list[str] = field(default_factory=list)
@@ -166,20 +167,22 @@ class Run:
             self.outcomes[number].gave_up = reason
 
     def run_transaction(self, session: psycopg.Connection, transaction: list[Statement]) -> None:
-        first, held = len(self.outcomes), {}
+        first, held, starts = len(self.outcomes), {}, []
         for statement in transaction:
             if self.traffic:
                 self.traffic.statement = len(self.outcomes)
-            started = time.perf_counter()
+            starts.append(time.perf_counter())
             try:
                 found, commits = self.execute(session, statement, only=len(transaction) == 1)
             except psycopg.Error as error:
                 raise StallcheckError(f"{statement.place}: {str(error).strip()}") from error
-            seconds = time.perf_counter() - started
+            seconds = time.perf_counter() - starts[-1]
             locks = strongest((self.known[oid].table, mode) for oid, mode in found if oid in self.known)
             added = {table: mode for table, mode in locks.items() if held.get(table) != mode}
             self.outcomes.append(Outcome(statement, first, added, seconds, commits))
             held = locks
+        for outcome, start in zip(self.outcomes[first:], starts, strict=True):
+            outcome.held_ms = (time.perf_counter() - start) * 1000
 
     def execute(
         self, session: psycopg.Connection, statement: Statement, only: bool
