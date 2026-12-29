@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from pg_stallcheck.errors import StallcheckError
@@ -5,7 +7,7 @@ from pg_stallcheck.fill import fill
 from pg_stallcheck.runner import Migration, Reader, discover, measure
 from pg_stallcheck.schema import with_parents
 from pg_stallcheck.sql import read_statements, transactions
-from pg_stallcheck.traffic import Job, behind, generated_jobs
+from pg_stallcheck.traffic import Job, Wait, behind, generated_jobs
 
 SCHEMA = """
 CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL, note text);
@@ -93,6 +95,14 @@ def test_a_query_that_waits_behind_another_blocked_query_counts_too(check):
     assert update.wait_ms > 200
     assert behind(1, 3, {3: [2], 2: [1]})
     assert not behind(1, 3, {3: [2], 2: [3]})
+
+
+def test_the_length_of_a_wait_is_the_tighter_of_what_the_server_and_the_client_saw():
+    worker = SimpleNamespace(runs=[(0.0, 0.1), (1.0, 1.5), (1.6, 1.7), (2.0, 9.0)])
+    seen = {"waited": 300, "asked": 1.3, "answered": 1.31}
+    assert Wait(worker, 1, None, **seen, gone=1.6).ms == pytest.approx(500)
+    assert Wait(worker, 1, None, **seen, gone=1.33).ms == pytest.approx(320)
+    assert Wait(worker, 1, None, **seen).ms == pytest.approx(500)
 
 
 def test_queries_that_block_each_other_are_not_charged_to_the_migration(check):

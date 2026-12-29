@@ -78,6 +78,12 @@ def test_values_of_an_indexed_column_do_not_arrive_sorted(connection):
     assert correlation["code"] < 0.1
 
 
+def test_columns_that_only_ride_along_in_a_unique_index_are_not_part_of_the_key(connection):
+    connection.execute("CREATE TABLE t (a boolean NOT NULL, b integer NOT NULL, UNIQUE (b) INCLUDE (a))")
+    [table] = with_parents(connection, {"t"}, {})
+    assert table.unique_keys == [["b"]]
+
+
 def test_tables_that_have_rows_are_left_alone(connection):
     connection.execute("CREATE TABLE t (id serial PRIMARY KEY, x integer); INSERT INTO t (x) VALUES (42)")
     fill(connection, with_parents(connection, {"t"}, {}), {"t": 1000})

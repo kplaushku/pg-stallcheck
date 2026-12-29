@@ -1,9 +1,11 @@
 import random
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from math import inf
 
 import psycopg
 
@@ -41,12 +43,16 @@ class Wait:
     waited: float = 0
     asked: float = 0
     answered: float = 0
-    gone: float = float("inf")
+    gone: float = inf
 
     @property
     def ms(self) -> float:
-        overlapping = (end - start for start, end in self.worker.runs if start <= self.answered and end >= self.asked)
-        return min(self.waited + (self.gone - self.answered) * 1000, max(overlapping, default=float("inf")) * 1000)
+        runs, latency = self.worker.runs, 0.0
+        position = bisect_right(runs, (self.answered, inf)) - 1
+        while position >= 0 and runs[position][1] >= self.asked:
+            latency = max(latency, runs[position][1] - runs[position][0])
+            position -= 1
+        return min(self.waited + (self.gone - self.answered) * 1000, latency * 1000)
 
 
 def generated_jobs(connection: psycopg.Connection, tables: list[Table], migration: str) -> list[Job]:
@@ -132,33 +138,32 @@ class Traffic:
         self._spied = None
 
     def _watch(self) -> None:
+        open_waits: dict[tuple[int, str], Wait] = {}
         try:
-            self._look_until_told()
+            while not self._watched.is_set():
+                self._look(open_waits)
+                time.sleep(PAUSE)
         except psycopg.Error as error:
             self._blinded = error
 
-    def _look_until_told(self) -> None:
-        seen: dict[tuple[int, str], Wait] = {}
-        while not self._watched.is_set():
-            statement, asked = self.statement, time.perf_counter()
-            rows = self._connection.execute(BLOCKED, [list(self.workers)]).fetchall()
-            answered = time.perf_counter()
-            blockers = {pid: by for pid, *_, by in rows}
-            blocked = set()
-            for pid, since, waited, relation, mode, _ in rows:
-                if not behind(self.session, pid, blockers):
-                    continue
+    def _look(self, open_waits: dict[tuple[int, str], Wait]) -> None:
+        statement, asked = self.statement, time.perf_counter()
+        rows = self._connection.execute(BLOCKED, [list(self.workers)]).fetchall()
+        answered = time.perf_counter()
+        blockers = {pid: by for pid, *_, by in rows}
+        blocked = set()
+        for pid, since, waited, relation, mode, _ in rows:
+            if behind(self.session, pid, blockers):
                 blocked.add((pid, since))
-                if (pid, since) not in seen:
-                    seen[pid, since] = Wait(self.workers[pid], relation, mode)
-                    self.waits.append(seen[pid, since])
-                wait = seen[pid, since]
+                if (pid, since) not in open_waits:
+                    open_waits[pid, since] = Wait(self.workers[pid], relation, mode)
+                    self.waits.append(open_waits[pid, since])
+                wait = open_waits[pid, since]
                 wait.statement, wait.waited, wait.asked, wait.answered = statement, waited, asked, answered
-            for key in seen.keys() - blocked:
-                seen.pop(key).gone = answered
-            if (spied := self._spied) is not None:
-                spied.update(self._connection.execute(HELD.format(self.session)).fetchall())
-            time.sleep(PAUSE)
+        for key in open_waits.keys() - blocked:
+            open_waits.pop(key).gone = answered
+        if (spied := self._spied) is not None:
+            spied.update(self._connection.execute(HELD.format(self.session)).fetchall())
 
 
 def behind(session: int, pid: int, blockers: dict[int, list[int]]) -> bool:
