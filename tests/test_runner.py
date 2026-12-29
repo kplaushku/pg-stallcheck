@@ -44,13 +44,14 @@ def test_rewrite_blocks_reads_and_writes(check):
     [outcome] = check(rewrite)
     assert outcome.locks == {"orders": "AccessExclusiveLock"}
     assert 200 < outcome.wait_ms <= outcome.seconds * 1000 + 50
+    assert outcome.waiting.keys() == {"reads of orders", "writes to orders"}
 
 
 def test_index_build_blocks_writes_only(check):
     [outcome] = check("CREATE INDEX ON orders (slow(amount)) WHERE id = 1")
     assert outcome.locks == {"orders": "ShareLock"}
     assert outcome.wait_ms > 200
-    assert outcome.waiting == "writes to orders"
+    assert outcome.waiting.keys() == {"writes to orders"}
 
 
 def test_concurrent_index_build_blocks_nobody(check):
@@ -97,7 +98,7 @@ def test_row_locks_are_attributed_to_the_update(check):
     _, backfill, _, _ = check("BEGIN; UPDATE orders SET note = 'x'; SELECT pg_sleep(0.3); COMMIT;")
     assert backfill.locks == {"orders": "RowExclusiveLock"}
     assert backfill.wait_ms > 200
-    assert backfill.waiting == "writes to orders"
+    assert backfill.waiting.keys() == {"writes to orders"}
 
 
 def test_indirect_waits_are_counted(check):

@@ -21,7 +21,7 @@ REPEATS = 5
 class Result:
     statement: Statement
     locks: dict[str, str]
-    waiting: str
+    waiting: list[str]
     small_ms: float
     large_ms: float
     predicted_ms: float
@@ -105,12 +105,13 @@ def merge_runs(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Out
         small_ms, large_ms = estimate_wait(smalls), estimate_wait(larges)
         longest = max(larges, key=lambda run: run.wait_ms)
         runs = (*smalls, *larges)
+        waits = {label: max(run.waiting.get(label, 0) for run in larges) for run in larges for label in run.waiting}
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(
             Result(
                 statement=longest.statement,
                 locks=strongest(lock for run in runs for lock in run.locks.items()),
-                waiting=longest.waiting,
+                waiting=sorted(label for label, ms in waits.items() if ms > longest.wait_ms / 2),
                 small_ms=small_ms,
                 large_ms=large_ms,
                 predicted_ms=max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),

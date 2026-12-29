@@ -52,7 +52,7 @@ def notes(report: Report) -> list[tuple[str, str]]:
         place = result.statement.place
         if report.over(result):
             advice, page = safer_form(result.statement, result.held_by_transaction) or ("", "")
-            found.append((f"{place} blocks {result.waiting}. {advice}".rstrip(), page and MANUAL + page))
+            found.append((f"{place} blocks {', '.join(result.waiting)}. {advice}".rstrip(), page and MANUAL + page))
         if result.gave_up:
             stopped.setdefault(result.gave_up, []).append(place)
         for failure in result.failing_traffic:

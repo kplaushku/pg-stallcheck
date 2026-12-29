@@ -19,9 +19,9 @@ def report(tmp_path):
     index, column, select = read_statements(path)
     share, exclusive = {"orders": "ShareLock"}, {"orders": "AccessExclusiveLock", "items": "ShareRowExclusiveLock"}
     results = [
-        Result(index, share, "writes to orders", 60.2, 300, 6000, False, [], 61, ""),
-        Result(column, exclusive, "reads of orders", 2, 3, 26.75, False, ['reads: no "a"'], 5003, "lock timeout"),
-        Result(select, {}, "", 0, 0, 0, False, [], 0, ""),
+        Result(index, share, ["writes to orders"], 60.2, 300, 6000, False, [], 61, ""),
+        Result(column, exclusive, ["reads of orders"], 2, 3, 26.75, False, ['reads: no "a"'], 5003, "lock timeout"),
+        Result(select, {}, [], 0, 0, 0, False, [], 0, ""),
     ]
     return Report("18.7", 500, Scale(0.05), {"orders": 5_000_000, "items": 9_000}, results)
 
@@ -84,6 +84,13 @@ def test_estimate_uses_the_shortest_hold_and_the_largest_share():
     assert estimate_wait([late_query, run(held=60, wait=57)]) == pytest.approx(57)
     assert estimate_wait([run(held=50, wait=0), run(held=60, wait=60)]) == 50
     assert estimate_wait([run(held=50, wait=0), run(held=60, wait=0)]) == 0
+
+
+def test_all_blocked_traffic_is_named():
+    first, second = run(held=300, wait=290), run(held=300, wait=280)
+    first.waiting, second.waiting = {"reads": 290, "late": 40}, {"writes": 280}
+    [result] = merge_runs(Scale(0.05), [[[first], [first]], [[second], [second]]], [run(held=1, wait=0)])
+    assert result.waiting == ["reads", "writes"]
 
 
 def test_batched_loops_are_not_extrapolated():

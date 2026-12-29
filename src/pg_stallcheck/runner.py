@@ -40,7 +40,7 @@ class Outcome:
     commits: int = 1
     held_ms: float = 0
     wait_ms: float = 0
-    waiting: str = ""
+    waiting: dict[str, float] = field(default_factory=dict)
     failing_traffic: list[str] = field(default_factory=list)
     gave_up: str = ""
 
@@ -115,8 +115,9 @@ def measure(
         raise
     for wait in traffic.waits:
         outcome = run.attribute(wait)
-        if wait.ms > outcome.wait_ms:
-            outcome.wait_ms, outcome.waiting = wait.ms, wait.worker.job.label
+        label = wait.worker.job.label
+        outcome.waiting[label] = max(outcome.waiting.get(label, 0), wait.ms)
+        outcome.wait_ms = max(outcome.wait_ms, wait.ms)
     for worker in traffic.workers.values():
         if worker.failure:
             statement, message = worker.failure
