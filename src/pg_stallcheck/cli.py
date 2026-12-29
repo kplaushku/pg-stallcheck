@@ -34,7 +34,7 @@ def command(arguments: list[str]) -> int:
     return 1 if report.failed else 0
 
 
-def duration(text: str) -> float:
+def milliseconds(text: str) -> float:
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(ms|s|min)", text)
     if not match:
         raise argparse.ArgumentTypeError(f"{text!r} is not a duration such as 500ms, 2s or 1min")
@@ -65,7 +65,7 @@ def parse(arguments: list[str]) -> argparse.Namespace:
     add(
         "--budget",
         dest="budget_ms",
-        type=duration,
+        type=milliseconds,
         default="500ms",
         metavar="TIME",
         help="longest wait to accept, 500ms by default",
