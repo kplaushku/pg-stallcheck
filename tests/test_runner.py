@@ -10,6 +10,7 @@ from pg_stallcheck.traffic import Job, behind, generated_jobs
 SCHEMA = """
 CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL, note text);
 CREATE TABLE stock (id bigserial PRIMARY KEY, units integer NOT NULL);
+CREATE TABLE units (id serial PRIMARY KEY);
 CREATE INDEX orders_amount ON orders (amount);
 CREATE FUNCTION slow(integer) RETURNS integer IMMUTABLE LANGUAGE plpgsql
 AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN $1; END $$;
@@ -25,10 +26,10 @@ def check(scratch, tmp_path):
         template = scratch.create()
         with scratch.connect(template) as connection:
             connection.execute(SCHEMA)
-        discover(scratch, template, migration)
+        later = discover(scratch, template, migration)
         with scratch.connect(template) as connection:
-            tables = with_parents(connection, {"orders", "stock"})
-            fill(connection, tables, {"orders": 1000, "stock": 1000})
+            tables = with_parents(connection, {"orders", "stock"}, later)
+            fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50})
             jobs = jobs or generated_jobs(connection, tables, text)
         return measure(scratch, template, migration, jobs)
 
@@ -54,6 +55,16 @@ def test_a_concurrent_index_build_runs_outside_a_transaction_and_blocks_nobody(c
     assert outcome.locks == {"orders": "ShareUpdateExclusiveLock"}
     assert outcome.seconds > 0.28
     assert outcome.wait_ms == 0
+
+
+def test_a_loop_that_commits_after_every_batch_runs_as_it_would_in_production(check):
+    [batches] = check("""DO $$ BEGIN FOR batch IN 0..9 LOOP
+        UPDATE orders SET note = 'x' WHERE id > batch * 100 AND id <= batch * 100 + 100; PERFORM pg_sleep(0.03); COMMIT;
+    END LOOP; END $$""")
+    assert batches.locks == {"orders": "RowExclusiveLock"}
+    assert batches.commits == 11
+    assert batches.seconds > 0.28
+    assert 0 < batches.wait_ms < 200
 
 
 def test_the_wait_is_charged_to_the_statement_that_took_the_lock_not_to_the_slow_one_after_it(check):
@@ -96,6 +107,18 @@ def test_locks_on_an_index_belong_to_its_table_and_new_tables_do_not_count(check
     assert create.locks == index.locks == {}
 
 
+def test_rows_already_satisfy_the_keys_that_the_migration_adds(check):
+    schema_has_no_such_keys = """
+        ALTER TABLE orders ADD FOREIGN KEY (amount) REFERENCES units (id);
+        CREATE UNIQUE INDEX CONCURRENTLY ON stock (units);
+        ALTER TABLE orders ADD PRIMARY KEY (note), DROP CONSTRAINT orders_pkey;"""
+    assert [outcome.locks.keys() for outcome in check(schema_has_no_such_keys)] == [
+        {"orders", "units"},
+        {"stock"},
+        {"orders"},
+    ]
+
+
 def test_a_statement_that_fails_is_reported_with_its_place(check):
     with pytest.raises(StallcheckError, match=r'migration\.sql:2: column "nope" of relation "orders" does not exist'):
         check("SELECT 1;\nALTER TABLE orders DROP COLUMN nope;")
@@ -106,18 +129,16 @@ def test_concurrently_inside_a_transaction_fails_as_it_would_in_production(check
         check("BEGIN; CREATE INDEX CONCURRENTLY ON orders (amount); COMMIT;")
 
 
-def test_discovery_finds_tables_behind_a_search_path_a_cascade_and_an_index_name(scratch, tmp_path):
+def test_discovery_finds_tables_behind_a_search_path_a_cascade_an_index_and_a_loop(scratch, tmp_path):
     path = tmp_path / "migration.sql"
     path.write_text(
         "SET search_path = shop; CREATE INDEX CONCURRENTLY ON items (id); DROP INDEX CONCURRENTLY public.orders_amount;"
         "DROP TABLE public.stock CASCADE; CREATE TABLE fresh (id integer);"
+        "DO $$ BEGIN UPDATE public.units SET id = id; COMMIT; END $$;"
     )
     template = scratch.create()
     with scratch.connect(template) as connection:
         connection.execute(SCHEMA + "CREATE SCHEMA shop; CREATE TABLE shop.items (id bigint REFERENCES stock);")
         connection.execute("CREATE TABLE untouched ()")
-    assert discover(scratch, template, Migration([transactions(read_statements(path))])) == {
-        "orders",
-        "shop.items",
-        "stock",
-    }
+    locked = discover(scratch, template, Migration([transactions(read_statements(path))]))
+    assert locked.keys() == {"orders", "shop.items", "stock", "units"}

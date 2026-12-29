@@ -1,14 +1,16 @@
 import argparse
+import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
 
-from .check import create_filled, create_schema, read_jobs, read_migration
+from .check import check
 from .errors import StallcheckError
-from .runner import Outcome, discover, measure
-from .schema import with_parents
+from .predict import NOISE_MS
+from .report import FORMATS
 from .scratch import Scratch
-from .traffic import generated_jobs
+
+UNITS = {"ms": 1, "s": 1000, "min": 60_000}
 
 
 def main() -> None:
@@ -19,40 +21,67 @@ def command(arguments: list[str]) -> int:
     options = parse(arguments)
     try:
         with Scratch(options.dsn) as scratch:
-            outcomes = check(scratch, options)
+            report = check(
+                scratch,
+                schema=options.schema,
+                counts=options.tables,
+                migrations=options.migrations,
+                budget_ms=options.budget,
+                rows=options.rows,
+                seed=options.seed,
+                traffic=options.traffic,
+                single_transaction=options.single_transaction,
+            )
     except StallcheckError as error:
         print(f"pg-stallcheck: {error}", file=sys.stderr)
         return 2
-    for outcome in outcomes:
-        locks = ", ".join(f"{mode} on {table}" for table, mode in outcome.locks.items())
-        print(f"{outcome.wait_ms:8.0f} ms  {outcome.statement.sql.splitlines()[0][:70]}  {locks}")
-    return 0
+    print(FORMATS[options.format](report))
+    return 1 if report.failed else 0
+
+
+def budget(text: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(ms|s|min)", text)
+    if not match:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a duration such as 500ms, 2s or 1min")
+    ms = float(match[1]) * UNITS[match[2]]
+    if ms < NOISE_MS:
+        raise argparse.ArgumentTypeError(f"waits under {NOISE_MS} ms cannot be told from noise")
+    return ms
+
+
+def row_count(text: str) -> int:
+    if not text.replace("_", "").isdecimal() or int(text) < 1000:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of rows of at least 1000")
+    return int(text)
 
 
 def parse(arguments: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="pg-stallcheck", description="Measure how long a migration blocks queries.")
-    parser.add_argument("migrations", nargs="+", type=Path, metavar="migration", help="SQL files, in order")
-    parser.add_argument("--dsn", default="", help="server where databases may be created; default: the PG* variables")
-    parser.add_argument("--schema", action="append", type=Path, required=True, help="SQL to run before; repeatable")
-    parser.add_argument("--rows", type=int, default=100_000, help="rows in every table the migration touches")
-    parser.add_argument("--seed", type=Path, help="SQL that inserts what the generator cannot")
-    parser.add_argument("--traffic", type=Path, help="your own queries, instead of generated reads and updates")
-    parser.add_argument("--single-transaction", action="store_true", help="wrap each file in BEGIN and COMMIT")
-    parser.add_argument("--version", action="version", version=version("pg-stallcheck"))
+    parser = argparse.ArgumentParser(
+        prog="pg-stallcheck",
+        description="Runs a migration next to live traffic at two small table sizes and predicts how long queries "
+        "would wait in production. Exit code: 0 within budget, 1 over budget, 2 error.",
+    )
+    add = parser.add_argument
+    add("migrations", nargs="+", type=Path, metavar="migration", help="SQL files to check, in order")
+    add(
+        "--schema",
+        action="append",
+        type=Path,
+        required=True,
+        help="SQL to run first, repeatable: a schema dump, or the earlier migrations",
+    )
+    add("--tables", type=Path, required=True, help="TOML file with production row counts: orders = 5_000_000")
+    add("--dsn", default="", help="server where databases may be created and dropped (default: the PG* variables)")
+    add("--budget", type=budget, default=500.0, metavar="500ms", help="longest wait to accept (default: 500ms)")
+    add(
+        "--rows",
+        type=row_count,
+        help="rows in the largest table at the larger size (default: 250,000, or a "
+        "twentieth of production if that is more)",
+    )
+    add("--seed", type=Path, help="SQL that inserts rows the generator cannot")
+    add("--traffic", type=Path, help="SQL with your own queries, instead of generated reads and updates by key")
+    add("--single-transaction", action="store_true", help="wrap each file in BEGIN and COMMIT, as many tools do")
+    add("--format", choices=FORMATS, default="text", help="default: text")
+    add("--version", action="version", version=version("pg-stallcheck"))
     return parser.parse_args(arguments)
-
-
-def check(scratch: Scratch, options: argparse.Namespace) -> list[Outcome]:
-    migration = read_migration(options.migrations, options.single_transaction)
-    schema = create_schema(scratch, options.schema)
-    touched = discover(scratch, schema, migration)
-    with scratch.connect(schema) as connection:
-        tables = with_parents(connection, touched)
-    filled = create_filled(scratch, schema, tables, {table.name: options.rows for table in tables}, options.seed)
-    if options.traffic:
-        jobs = read_jobs(options.traffic)
-    else:
-        text = " ".join(path.read_text() for path in options.migrations)
-        with scratch.connect(filled) as connection:
-            jobs = generated_jobs(connection, [table for table in tables if table.name in touched], text)
-    return measure(scratch, filled, migration, jobs)
