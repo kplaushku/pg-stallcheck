@@ -10,7 +10,7 @@ from .errors import StallcheckError
 from .fill import fill
 from .predict import Scale
 from .runner import Migration, Outcome, Reader, discover, measure, strongest
-from .schema import Table, table_name, with_parents
+from .schema import Table, read_table, table_name, with_parents
 from .scratch import Scratch
 from .sql import Statement, read_statements, transactions
 from .traffic import Job, generated_jobs
@@ -68,20 +68,27 @@ def check(
     locked = discover(scratch, empty, migration)
     if not locked:
         return Report(scratch.version, budget_ms, Scale(1), {}, [])
-    with scratch.connect(empty) as connection:
-        tables = with_parents(connection, set(locked), locked)
-        production, widths = read_counts(connection, counts, tables)
-    scale = Scale.choose(production, rows)
-    scale.check_budget(budget_ms, production)
     text = " ".join(path.read_text() for path in migrations)
-    sizes = []
-    for size in scale.rows(production):
-        database = create_filled(scratch, empty, tables, size, widths, seed)
-        with scratch.connect(database) as connection:
-            busy = [table for table in tables if table.name in locked]
-            jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
-        sizes.append((database, jobs))
-    queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
+    while True:
+        with scratch.connect(empty) as connection:
+            tables = with_parents(connection, set(locked), locked)
+            production, widths = read_counts(connection, counts, tables)
+        scale = Scale.choose(production, rows)
+        scale.check_budget(budget_ms, production)
+        sizes = []
+        for size in scale.rows(production):
+            database = create_filled(scratch, empty, tables, size, widths, seed)
+            with scratch.connect(database) as connection:
+                busy = [table for table in tables if table.name in locked]
+                jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
+            sizes.append((database, jobs))
+        queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
+        # Triggers and loops can lock more tables once there are rows.
+        late = {table for outcome in queued for table in outcome.locks} - locked.keys()
+        if not late:
+            break
+        with scratch.connect(empty) as connection:
+            locked |= {name: read_table(connection, name) for name in late}
     passes = []
     for _ in range(2):
         # Alternate the sizes so that a slow spell affects both.

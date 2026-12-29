@@ -83,6 +83,17 @@ def test_traffic_that_the_migration_breaks_is_named(stallcheck):
     assert 'its waits are unknown: SELECT note FROM orders WHERE id = 1: column "note"' in " ".join(out.split())
 
 
+def test_a_table_that_is_only_locked_once_there_are_rows_gets_rows_and_traffic_too(stallcheck):
+    schema = SCHEMA + "CREATE TABLE items (id bigserial PRIMARY KEY);"
+    migration = """DO $$ DECLARE item record; BEGIN
+        FOR item IN SELECT id FROM items LOOP UPDATE orders SET note = 'x' WHERE id = item.id; END LOOP;
+        PERFORM pg_sleep(0.3);
+    END $$"""
+    code, out, _ = stallcheck(migration, "--budget", "200ms", schema=schema, tables="orders = 1000\nitems = 1000")
+    assert code == 1
+    assert "blocks writes to orders" in " ".join(out.split())
+
+
 def test_json_goes_to_stdout_and_nothing_else_does(stallcheck):
     _, out, err = stallcheck("SET lock_timeout = '100ms'; ALTER TABLE orders ADD x integer", "--format", "json")
     assert json.loads(out)["statements"][1]["locks"] == {"orders": "AccessExclusiveLock"}
