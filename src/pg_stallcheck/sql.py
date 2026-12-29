@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pglast
@@ -27,7 +28,7 @@ class Statement:
     file: str
     line: int
     sql: str
-    node: ast.Node
+    node: ast.Node = field(compare=False, repr=False)
 
     @property
     def place(self) -> str:
@@ -54,6 +55,7 @@ def read_statements(path: Path) -> list[Statement]:
         text = path.read_text()
     except (OSError, UnicodeDecodeError) as error:
         raise StallcheckError(f"cannot read {path}: {error}") from error
+    text = re.sub(r"^\\(un)?restrict .*", "", text, flags=re.MULTILINE)
     try:
         parsed = pglast.parse_sql(text)
     except pglast.parser.ParseError as error:

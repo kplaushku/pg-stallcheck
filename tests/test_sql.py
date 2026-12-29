@@ -25,6 +25,11 @@ def test_statements_keep_their_text_and_line(read):
     ]
 
 
+def test_pg_dump_output_is_read_without_its_psql_lines(read):
+    [create] = read("\\restrict LoSU6lm6\n\nCREATE TABLE public.orders (id bigint);\n\n\\unrestrict LoSU6lm6\n")
+    assert (create.line, create.sql) == (3, "CREATE TABLE public.orders (id bigint)")
+
+
 def test_statements_between_begin_and_commit_share_a_transaction(read):
     groups = transactions(read("SELECT 1; BEGIN; SELECT 2; SELECT 3; COMMIT; SELECT 4; START TRANSACTION; ROLLBACK;"))
     assert [[s.sql for s in group] for group in groups] == [
