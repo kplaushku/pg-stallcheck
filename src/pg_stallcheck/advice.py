@@ -10,6 +10,8 @@ CONCURRENTLY = (
     "CREATE INDEX CONCURRENTLY, outside a transaction. It takes longer and lets writes through.",
     "sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY",
 )
+DROP_CONCURRENTLY = ("DROP INDEX CONCURRENTLY, outside a transaction.", "sql-dropindex.html")
+REINDEX_CONCURRENTLY = ("REINDEX ... CONCURRENTLY, outside a transaction.", "sql-reindex.html#SQL-REINDEX-CONCURRENTLY")
 NOT_VALID = (
     "ADD CONSTRAINT ... NOT VALID, commit, then VALIDATE CONSTRAINT, which reads the table without blocking writes.",
     "sql-altertable.html#SQL-ALTERTABLE-DESC-VALIDATE-CONSTRAINT",
@@ -19,27 +21,26 @@ USING_INDEX = (
     "sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT-USING-INDEX",
 )
 CHECK_FIRST = (
-    "ADD CONSTRAINT ... CHECK (column IS NOT NULL) NOT VALID, commit, VALIDATE CONSTRAINT, then SET NOT NULL: "
-    "with a valid check it skips the scan. Drop the check afterwards.",
+    "ADD CONSTRAINT ... CHECK (column IS NOT NULL) NOT VALID, commit, VALIDATE CONSTRAINT, then SET NOT NULL, which "
+    "skips the scan because of the valid check. Drop the check afterwards.",
     "sql-altertable.html#SQL-ALTERTABLE-DESC-SET-DROP-NOT-NULL",
 )
 NEW_COLUMN = (
-    "Add a nullable column without a default, fill it in batches with a trigger keeping new rows in step, then switch "
-    "to it. The table is not rewritten.",
+    "Add a nullable column without a default, which rewrites nothing. Fill it in batches while a trigger keeps new "
+    "rows in step, then switch to it.",
     "sql-altertable.html#SQL-ALTERTABLE-NOTES",
 )
 BATCHES = (
-    "Change a few thousand rows per transaction, so that each row is locked for a moment only.",
+    "Change a few thousand rows per transaction, so that no row stays locked for long.",
     "explicit-locking.html#LOCKING-ROWS",
 )
 OWN_TRANSACTION = (
     "The lock outlives the statement because its transaction goes on. Commit right after it, or take the lock last.",
     "explicit-locking.html#LOCKING-TABLES",
 )
-DROP_CONCURRENTLY = ("DROP INDEX CONCURRENTLY, outside a transaction.", "sql-dropindex.html")
-REINDEX_CONCURRENTLY = (
-    "REINDEX ... CONCURRENTLY, outside a transaction.",
-    "sql-reindex.html#SQL-REINDEX-CONCURRENTLY",
+TIMEOUT = (
+    "SET lock_timeout below the budget before the statement, and run the migration again when it gives up.",
+    "runtime-config-client.html#GUC-LOCK-TIMEOUT",
 )
 
 BY_COMMAND = {
@@ -57,8 +58,7 @@ BY_CONSTRAINT = {
 
 
 def safer(statement: Statement, outlived: bool) -> tuple[str, str] | None:
-    found = OWN_TRANSACTION if outlived else rule(statement.node)
-    return found and (found[0], MANUAL + found[1])
+    return OWN_TRANSACTION if outlived else rule(statement.node)
 
 
 def rule(node: ast.Node) -> tuple[str, str] | None:

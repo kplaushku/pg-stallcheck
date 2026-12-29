@@ -8,7 +8,7 @@ from pglast import parse_sql
 from .errors import StallcheckError
 from .fill import fill
 from .predict import Scale
-from .runner import Migration, Outcome, discover, measure
+from .runner import Migration, Outcome, Reader, discover, measure, strongest
 from .schema import Table, table_name, with_parents
 from .scratch import Scratch
 from .sql import Statement, read_statements, transactions
@@ -19,7 +19,6 @@ REPEATS = 3
 
 @dataclass(frozen=True)
 class Result:
-    number: int
     statement: Statement
     locks: dict[str, str]
     waiting: str
@@ -28,6 +27,8 @@ class Result:
     predicted_ms: float
     outlived: bool
     broken: list[str]
+    queued_ms: float
+    gave_up: str
 
 
 @dataclass(frozen=True)
@@ -41,9 +42,12 @@ class Report:
     def over(self, result: Result) -> bool:
         return result.predicted_ms > self.budget_ms
 
+    def queue_over(self, result: Result) -> bool:
+        return result.queued_ms > self.budget_ms
+
     @property
     def failed(self) -> bool:
-        return any(map(self.over, self.results))
+        return any(self.over(result) or self.queue_over(result) for result in self.results)
 
 
 def check(
@@ -76,35 +80,43 @@ def check(
             busy = [table for table in tables if table.name in locked]
             jobs = read_jobs(traffic) if traffic else generated_jobs(connection, busy, text)
         sizes.append((database, jobs))
-    # Alternate the sizes so that a slow spell affects both.
-    passes = [[measure(scratch, database, migration, jobs) for database, jobs in sizes] for _ in range(REPEATS)]
-    small, large = zip(*passes, strict=True)
-    return Report(scratch.version, budget_ms, scale, production, extend(scale, small, large))
+    queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
+    passes = []
+    for _ in range(2):
+        # Alternate the sizes so that a slow spell affects both.
+        passes += [[measure(scratch, database, migration, jobs) for database, jobs in sizes] for _ in range(REPEATS)]
+        report = Report(scratch.version, budget_ms, scale, production, extend(scale, passes, queued))
+        if not any(map(report.over, report.results)):
+            break
+    return report
 
 
-def extend(scale: Scale, small: tuple[list[Outcome], ...], large: tuple[list[Outcome], ...]) -> list[Result]:
+def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome]) -> list[Result]:
     results = []
-    for number, (smalls, larges) in enumerate(zip(zip(*small, strict=True), zip(*large, strict=True), strict=True), 1):
-        typical = min(larges, key=lambda outcome: outcome.wait_ms or float("inf"))
+    for number, behind in enumerate(queued):
+        smalls, larges = ([outcomes[number] for outcomes in runs] for runs in zip(*passes, strict=True))
         small_ms, large_ms = least(smalls), least(larges)
+        typical = next(outcome for outcome in larges if outcome.wait_ms in (large_ms, 0))
+        runs = (*smalls, *larges)
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(
             Result(
-                number,
-                typical.statement,
-                {table: mode for outcome in (*smalls, *larges) for table, mode in outcome.locks.items()},
-                typical.waiting,
-                small_ms,
-                large_ms,
-                max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),
-                typical.wait_ms > typical.seconds * 1000 + 50,
-                sorted({failure for outcome in (*smalls, *larges) for failure in outcome.broken}),
+                statement=typical.statement,
+                locks=strongest(lock for run in runs for lock in run.locks.items()),
+                waiting=typical.waiting,
+                small_ms=small_ms,
+                large_ms=large_ms,
+                predicted_ms=max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),
+                outlived=typical.wait_ms > typical.seconds * 1000 + 50,
+                broken=sorted({failure for run in runs for failure in run.broken}),
+                queued_ms=behind.wait_ms,
+                gave_up=behind.gave_up,
             )
         )
     return results
 
 
-def least(outcomes: tuple[Outcome, ...]) -> float:
+def least(outcomes: list[Outcome]) -> float:
     return min((outcome.wait_ms for outcome in outcomes if outcome.wait_ms), default=0)
 
 
