@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from pg_stallcheck.check import create_filled, create_schema, read_counts
@@ -62,12 +64,9 @@ def test_schema_errors_name_the_file_and_line(scratch, files):
         create_schema(scratch, files(broken="SELECT 1;\nALTER TABLE nope ADD x integer;"))
 
 
-def test_sizes_can_be_written_by_the_production_server(scratch, tmp_path):
+def test_table_sizes_query_writes_a_valid_tables_file(scratch, tmp_path):
     names = ["plain", '"Order Items"', 'shop."Orders"']
-    query = """
-        SELECT format('%s = { rows = %s, bytes = %s }', oid::regclass, rows, greatest(pg_table_size(oid) / rows, 1))
-        FROM pg_class, greatest(reltuples::bigint, 1) AS rows
-        WHERE relkind = 'r' AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)"""
+    query = Path(__file__).parent.parent.joinpath("examples/table_sizes.sql").read_text()
     with scratch.connect(scratch.create()) as connection:
         connection.execute("CREATE SCHEMA shop;" + "".join(f"CREATE TABLE {name} (id integer);" for name in names))
         connection.execute("INSERT INTO plain SELECT generate_series(1, 1234); ANALYZE")
