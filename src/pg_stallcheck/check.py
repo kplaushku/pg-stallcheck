@@ -14,7 +14,7 @@ from .scratch import Scratch
 from .sql import Statement, read_statements, transactions
 from .traffic import Job, generated_jobs
 
-REPEATS = 3
+REPEATS = 5
 
 
 @dataclass(frozen=True)

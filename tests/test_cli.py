@@ -9,7 +9,9 @@ HOLDS_THE_LOCK = "SET lock_timeout = '100ms'; BEGIN; ALTER TABLE orders ADD x in
 
 
 @pytest.fixture
-def stallcheck(dsn, tmp_path, capsys):
+def stallcheck(dsn, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("pg_stallcheck.check.REPEATS", 2)
+
     def stallcheck(migration, *flags, tables="orders = 1000", schema=SCHEMA, **files):
         arguments = [str(write(tmp_path, "migration.sql", migration)), "--dsn", dsn, *flags]
         arguments += ["--tables", str(write(tmp_path, "tables.toml", tables))]
