@@ -181,6 +181,20 @@ def test_rows_already_satisfy_the_keys_that_the_migration_adds(check):
     ]
 
 
+def test_a_procedure_that_hides_its_tables_is_refused_until_they_are_named(scratch, tmp_path):
+    template = scratch.create()
+    with scratch.connect(template) as connection:
+        connection.execute(SCHEMA)
+        connection.execute("""CREATE PROCEDURE backfill() LANGUAGE plpgsql
+                              AS $$ BEGIN UPDATE orders SET note = 'x'; COMMIT; END $$""")
+    path = tmp_path / "migration.sql"
+    path.write_text("CALL backfill();")
+    with pytest.raises(StallcheckError, match=r"migration\.sql:1: .* hides the tables it locks"):
+        discover(scratch, template, Migration([transactions(read_statements(path))]))
+    path.write_text("CALL backfill() /* orders */;")
+    assert discover(scratch, template, Migration([transactions(read_statements(path))])).keys() == {"orders"}
+
+
 def test_a_statement_that_fails_is_reported_with_its_place(check):
     with pytest.raises(StallcheckError, match=r'migration\.sql:2: column "nope" of relation "orders" does not exist'):
         check("SELECT 1;\nALTER TABLE orders DROP COLUMN nope;")

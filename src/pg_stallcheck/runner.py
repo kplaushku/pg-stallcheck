@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 import psycopg
+from pglast import ast
 from psycopg import errors
 
 from .errors import StallcheckError
@@ -84,7 +85,13 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
         locked = set().union(*(outcome.locks for outcome in outcomes))
         for statement in migration.alone:  # too short to observe on empty tables
             words = set(re.findall(r"\w+", statement.sql.lower()))
-            locked |= {relation.table for relation in run.known.values() if relation.name.lower() in words}
+            named = {relation.table for relation in run.known.values() if relation.name.lower() in words}
+            if not named and isinstance(statement.node, ast.CallStmt | ast.DoStmt):
+                raise StallcheckError(
+                    f"{statement.place}: this statement commits on its own, which hides the tables it locks. "
+                    "Name them in a comment inside it, as in CALL backfill() /* orders */;"
+                )
+            locked |= named
         left = {name: read_table(catalog, name) for name in locked}
     scratch.drop(database)
     return left
