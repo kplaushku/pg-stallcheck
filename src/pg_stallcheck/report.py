@@ -6,7 +6,7 @@ from .advice import MANUAL, TIMEOUT, safer
 from .check import Report, Result
 from .runner import Reader
 
-NOTHING = "The migration locks no table that exists before it."
+NOTHING = "The migration locks no table that exists before it. Views and materialized views are not watched."
 
 
 def duration(ms: float) -> str:

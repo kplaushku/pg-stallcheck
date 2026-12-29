@@ -102,7 +102,8 @@ def test_json_goes_to_stdout_and_nothing_else_does(stallcheck):
 
 def test_a_migration_that_locks_nothing_passes(stallcheck):
     code, out, _ = stallcheck("CREATE TABLE fresh (id integer)", tables="")
-    assert (code, out) == (0, "The migration locks no table that exists before it.\n")
+    assert code == 0
+    assert out.startswith("The migration locks no table that exists before it.")
 
 
 @pytest.mark.parametrize(
