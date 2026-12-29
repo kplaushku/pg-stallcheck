@@ -118,6 +118,13 @@ def test_errors_go_to_stderr_with_code_2(stallcheck, migration, files, message):
     assert message in err
 
 
+def test_a_crash_does_not_look_like_a_verdict(stallcheck, monkeypatch):
+    monkeypatch.setattr(cli, "check", lambda *_, **__: 1 / 0)
+    code, out, err = stallcheck("SELECT 1")
+    assert (code, out) == (2, "")
+    assert "ZeroDivisionError" in err
+
+
 @pytest.mark.parametrize("budget", ["fast", "-1s", "500", "1ms"])
 def test_a_budget_must_be_a_duration_above_the_noise(budget, capsys):
     with pytest.raises(SystemExit) as exit_:

@@ -1,6 +1,7 @@
 import argparse
 import re
 import sys
+import traceback
 from importlib.metadata import version
 from pathlib import Path
 
@@ -25,6 +26,9 @@ def command(arguments: list[str]) -> int:
             report = check(scratch, **options)
     except StallcheckError as error:
         print(f"pg-stallcheck: {error}", file=sys.stderr)
+        return 2
+    except Exception:  # Python would exit with 1, which means over budget
+        traceback.print_exc()
         return 2
     print(FORMATS[form](report))
     return 1 if report.failed else 0
