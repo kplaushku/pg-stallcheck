@@ -59,6 +59,16 @@ def test_a_migration_that_would_queue_behind_a_reader_fails_at_any_size(stallche
     assert stallcheck("SET lock_timeout = '300ms'; ALTER TABLE orders ADD x integer")[0] == 0
 
 
+def test_a_lock_timeout_in_the_dsn_stops_the_migration_but_not_the_traffic(stallcheck, dsn):
+    limited = dsn + "?options=-c%20lock_timeout%3D100ms"
+    migration = "BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
+    _, out, _ = stallcheck(migration, "--dsn", limited, "--format", "json")
+    alter = json.loads(out)["statements"][1]
+    assert min(alter["measured_ms"]) > 200
+    assert alter["behind_reader_ms"] < 1000
+    assert "lock timeout" in alter["gave_up"]
+
+
 def test_your_own_queries_replace_the_generated_ones(stallcheck):
     assert stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT 'orders are not involved'")[0] == 0
     code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT max(amount) FROM orders;")
