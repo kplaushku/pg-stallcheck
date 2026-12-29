@@ -23,7 +23,7 @@ def dsn():
         wait_until_ready(address)
         yield address
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
 
 
 def wait_until_ready(address):
