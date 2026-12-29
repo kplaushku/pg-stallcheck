@@ -19,19 +19,16 @@ LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum"""
 
-UNIQUE_KEYS = """
-SELECT ARRAY(SELECT a.attname::text FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(number, position)
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.number
-             WHERE k.position <= i.indnkeyatts ORDER BY k.position)
+NAMES = """ARRAY(SELECT a.attname::text FROM unnest({}) WITH ORDINALITY k(number, position)
+    JOIN pg_attribute a ON a.attrelid = {} AND a.attnum = k.number ORDER BY k.position)"""
+
+UNIQUE_KEYS = f"""
+SELECT {NAMES.format("(i.indkey::int2[])[0:i.indnkeyatts - 1]", "i.indrelid")}
 FROM pg_index i WHERE i.indrelid = to_regclass(%s) AND i.indisunique
 ORDER BY i.indisprimary DESC, i.indexrelid"""
 
-FOREIGN_KEYS = """
-SELECT c.confrelid::regclass::text,
-       ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(number, position)
-             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.number ORDER BY k.position),
-       ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(number, position)
-             JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.number ORDER BY k.position)
+FOREIGN_KEYS = f"""
+SELECT c.confrelid::regclass::text, {NAMES.format("c.conkey", "c.conrelid")}, {NAMES.format("c.confkey", "c.confrelid")}
 FROM pg_constraint c WHERE c.conrelid = to_regclass(%s) AND c.contype = 'f'
 ORDER BY c.oid"""
 
