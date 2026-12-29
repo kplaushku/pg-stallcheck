@@ -68,5 +68,8 @@ class Scratch:
         try:
             # Prepared statements fail once the migration changes their columns.
             return psycopg.connect(self._dsn, autocommit=True, prepare_threshold=None, **override)
+        except psycopg.ProgrammingError:
+            # psycopg quotes the invalid part, which can be the password.
+            raise StallcheckError("--dsn is not a valid connection string.") from None
         except psycopg.OperationalError as error:
             raise StallcheckError(f"cannot connect to the server in --dsn: {error}") from error

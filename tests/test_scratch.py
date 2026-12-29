@@ -51,3 +51,8 @@ def test_traffic_connections_have_no_timeouts(dsn):
 def test_unreachable_server():
     with pytest.raises(StallcheckError, match="cannot connect to the server in --dsn"):
         Scratch("postgresql://postgres@127.0.0.1:1/postgres")
+
+
+def test_invalid_dsn_is_not_printed():
+    with pytest.raises(StallcheckError, match=r"^--dsn is not a valid connection string\.$"):
+        Scratch("host=127.0.0.1 password=two words")
