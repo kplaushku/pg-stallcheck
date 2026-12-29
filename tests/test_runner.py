@@ -1,0 +1,123 @@
+import pytest
+
+from pg_stallcheck.errors import StallcheckError
+from pg_stallcheck.fill import fill
+from pg_stallcheck.runner import Migration, discover, measure
+from pg_stallcheck.schema import with_parents
+from pg_stallcheck.sql import read_statements, transactions
+from pg_stallcheck.traffic import Job, behind, generated_jobs
+
+SCHEMA = """
+CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL, note text);
+CREATE TABLE stock (id bigserial PRIMARY KEY, units integer NOT NULL);
+CREATE INDEX orders_amount ON orders (amount);
+CREATE FUNCTION slow(integer) RETURNS integer IMMUTABLE LANGUAGE plpgsql
+AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN $1; END $$;
+"""
+
+
+@pytest.fixture
+def check(scratch, tmp_path):
+    def check(text, jobs=None):
+        path = tmp_path / "migration.sql"
+        path.write_text(text)
+        migration = Migration([transactions(read_statements(path))])
+        template = scratch.create()
+        with scratch.connect(template) as connection:
+            connection.execute(SCHEMA)
+        discover(scratch, template, migration)
+        with scratch.connect(template) as connection:
+            tables = with_parents(connection, {"orders", "stock"})
+            fill(connection, tables, {"orders": 1000, "stock": 1000})
+            jobs = jobs or generated_jobs(connection, tables, text)
+        return measure(scratch, template, migration, jobs)
+
+    return check
+
+
+def test_a_rewrite_blocks_reads_and_writes_for_as_long_as_it_runs(check):
+    rewrite = "ALTER TABLE orders ALTER amount TYPE bigint USING CASE id WHEN 1 THEN slow(amount) ELSE amount END"
+    [outcome] = check(rewrite)
+    assert outcome.locks == {"orders": "AccessExclusiveLock"}
+    assert 200 < outcome.wait_ms <= outcome.seconds * 1000 + 50
+
+
+def test_an_index_build_blocks_writes_only(check):
+    [outcome] = check("CREATE INDEX ON orders (slow(amount)) WHERE id = 1")
+    assert outcome.locks == {"orders": "ShareLock"}
+    assert outcome.wait_ms > 200
+    assert outcome.waiting == "writes to orders"
+
+
+def test_a_concurrent_index_build_runs_outside_a_transaction_and_blocks_nobody(check):
+    [outcome] = check("CREATE INDEX CONCURRENTLY ON orders (slow(amount)) WHERE id = 1")
+    assert outcome.locks == {"orders": "ShareUpdateExclusiveLock"}
+    assert outcome.seconds > 0.28
+    assert outcome.wait_ms == 0
+
+
+def test_the_wait_is_charged_to_the_statement_that_took_the_lock_not_to_the_slow_one_after_it(check):
+    begin, alter, sleep, commit = check("BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;")
+    assert alter.wait_ms > 200
+    assert [begin.wait_ms, sleep.wait_ms, commit.wait_ms] == [0, 0, 0]
+    assert sleep.locks == {}
+
+
+def test_without_a_transaction_the_same_statements_block_nobody_for_long(check):
+    alter, sleep = check("ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3);")
+    assert alter.wait_ms < 150
+    assert sleep.wait_ms == 0
+
+
+def test_rows_locked_by_a_backfill_are_charged_to_the_backfill(check):
+    _, backfill, _, _ = check("BEGIN; UPDATE orders SET note = 'x'; SELECT pg_sleep(0.3); COMMIT;")
+    assert backfill.locks == {"orders": "RowExclusiveLock"}
+    assert backfill.wait_ms > 200
+    assert backfill.waiting == "writes to orders"
+
+
+def test_a_query_that_waits_behind_another_blocked_query_counts_too(check):
+    hot = [Job("hot row", ["UPDATE stock SET units = 1 WHERE id = 1"])] * 2
+    _, update, _, _ = check("BEGIN; UPDATE stock SET units = 2 WHERE id = 1; SELECT pg_sleep(0.3); COMMIT;", hot)
+    assert update.wait_ms > 200
+    assert behind(1, 3, {3: [2], 2: [1]})
+    assert not behind(1, 3, {3: [2], 2: [3]})
+
+
+def test_queries_that_block_each_other_are_not_charged_to_the_migration(check):
+    turn = Job("turn", ["SELECT pg_advisory_lock(1)", "SELECT pg_sleep(0.1)", "SELECT pg_advisory_unlock(1)"])
+    [sleep] = check("SELECT pg_sleep(0.5)", [turn, turn])
+    assert sleep.wait_ms == 0
+
+
+def test_locks_on_an_index_belong_to_its_table_and_new_tables_do_not_count(check):
+    drop, create, index = check("DROP INDEX orders_amount; CREATE TABLE fresh (id integer); CREATE INDEX ON fresh (id)")
+    assert drop.locks == {"orders": "AccessExclusiveLock"}
+    assert create.locks == index.locks == {}
+
+
+def test_a_statement_that_fails_is_reported_with_its_place(check):
+    with pytest.raises(StallcheckError, match=r'migration\.sql:2: column "nope" of relation "orders" does not exist'):
+        check("SELECT 1;\nALTER TABLE orders DROP COLUMN nope;")
+
+
+def test_concurrently_inside_a_transaction_fails_as_it_would_in_production(check):
+    with pytest.raises(StallcheckError, match="cannot run inside a transaction block"):
+        check("BEGIN; CREATE INDEX CONCURRENTLY ON orders (amount); COMMIT;")
+
+
+def test_discovery_finds_tables_behind_a_search_path_a_cascade_and_an_index_name(scratch, tmp_path):
+    path = tmp_path / "migration.sql"
+    path.write_text(
+        "SET search_path = shop; CREATE INDEX CONCURRENTLY ON items (id); DROP INDEX CONCURRENTLY public.orders_amount;"
+        "DROP TABLE public.stock CASCADE; CREATE TABLE fresh (id integer);"
+    )
+    template = scratch.create()
+    with scratch.connect(template) as connection:
+        connection.execute(SCHEMA + "CREATE SCHEMA shop; CREATE TABLE shop.items (id bigint REFERENCES stock);")
+        connection.execute("CREATE TABLE untouched ()")
+    assert discover(scratch, template, Migration([transactions(read_statements(path))])) == {
+        "orders",
+        "shop.items",
+        "stock",
+    }
