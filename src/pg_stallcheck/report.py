@@ -18,9 +18,17 @@ def duration(ms: float) -> str:
 def heading(report: Report) -> str:
     table = max(report.production, key=report.production.__getitem__)
     return (
-        f"PostgreSQL {report.version}, budget {duration(report.budget_ms)}. Longest wait of a query at two sizes of "
-        f"{table}, predicted for production, and behind someone who was already reading for {Reader.seconds} s."
+        f"PostgreSQL {report.version}, budget {duration(report.budget_ms)}. The longest wait of a query, by rows in "
+        f"{table}: measured at two sizes, predicted for production, and measured at the small size behind a reader "
+        f"that was there first and stays for {Reader.seconds} s."
     )
+
+
+def lock_names(locks: dict[str, str]) -> str:
+    tables: dict[str, list[str]] = {}
+    for table, mode in sorted(locks.items()):
+        tables.setdefault(re.sub(r"\B(?=[A-Z])", " ", mode[:-4]).upper(), []).append(table)
+    return "; ".join(f"{mode} on {', '.join(names)}" for mode, names in tables.items())
 
 
 def table(report: Report) -> list[list[str]]:
@@ -36,7 +44,7 @@ def table(report: Report) -> list[list[str]]:
                 duration(result.large_ms),
                 f"< {duration(limit)}" if result.predicted_ms < limit else duration(result.predicted_ms),
                 duration(result.queued_ms),
-                ", ".join(f"{re.sub(r'\B(?=[A-Z])', ' ', m[:-4]).upper()} on {t}" for t, m in result.locks.items()),
+                lock_names(result.locks),
                 " ".join(result.statement.sql.split()),
             ]
         )
@@ -51,7 +59,7 @@ def notes(report: Report) -> list[str]:
             advice = safer(result.statement, result.outlived)
             lines.append(f"{place} blocks {result.waiting}." + (f" {advice[0]} {MANUAL}{advice[1]}" if advice else ""))
         if result.gave_up:
-            lines.append(f"{place}: behind the reader, {result.gave_up}")
+            lines.append(f"{place} gave up behind the reader: {result.gave_up}.")
         lines += [f"{place}: from here on this traffic fails, its waits are unknown: {line}" for line in result.broken]
     if any(map(report.queue_over, report.results)):
         lines.append(f"Behind a reader: {TIMEOUT[0]} {MANUAL}{TIMEOUT[1]}")
@@ -62,7 +70,7 @@ def text(report: Report) -> str:
     if not report.results:
         return NOTHING
     header, *rows = table(report)
-    widths = [max(map(len, column)) for column in zip(header, *rows, strict=True)][:5]
+    widths = [4, *(max(map(len, column)) for column in list(zip(header, *rows, strict=True))[1:5])]
 
     def line(cells: list[str]) -> str:
         return "  ".join([*map(str.rjust, cells, widths), cells[5]])

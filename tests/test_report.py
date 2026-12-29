@@ -4,7 +4,7 @@ import pytest
 
 from pg_stallcheck.check import Report, Result, extend
 from pg_stallcheck.predict import Scale
-from pg_stallcheck.report import as_json, duration, markdown, text
+from pg_stallcheck.report import as_json, duration, lock_names, markdown, text
 from pg_stallcheck.runner import Outcome
 from pg_stallcheck.sql import read_statements
 
@@ -34,11 +34,16 @@ def test_text_lines_up_what_was_measured_predicted_and_queued(report):
         "OVER        60 ms        300 ms           6.0 s            61 ms  SHARE on orders",
         "      CREATE INDEX i ON orders (a)",
         "OVER         2 ms          3 ms        < 119 ms            5.0 s  "
-        "ACCESS EXCLUSIVE on orders, SHARE ROW EXCLUSIVE on items",
+        "SHARE ROW EXCLUSIVE on items; ACCESS EXCLUSIVE on orders",
         "      ALTER TABLE orders ADD x integer DEFAULT 1 | 2",
     ]
     assert lines[-1] == "Over budget."
     assert "SELECT 1" not in text(report)
+
+
+def test_tables_under_the_same_lock_are_listed_together():
+    locks = {"orders": "ShareRowExclusiveLock", "items": "AccessShareLock", "customers": "ShareRowExclusiveLock"}
+    assert lock_names(locks) == "SHARE ROW EXCLUSIVE on customers, orders; ACCESS SHARE on items"
 
 
 @pytest.mark.parametrize("form", [text, markdown])
@@ -46,7 +51,7 @@ def test_notes_say_what_to_do_where(report, form):
     notes = " ".join(form(report).split())
     assert "m.sql:1 blocks writes to orders. CREATE INDEX CONCURRENTLY, outside a transaction." in notes
     assert CREATE_INDEX in notes
-    assert "m.sql:2: behind the reader, lock timeout" in notes
+    assert "m.sql:2 gave up behind the reader: lock timeout." in notes
     assert 'm.sql:2: from here on this traffic fails, its waits are unknown: reads: no "a"' in notes
     assert "Behind a reader: SET lock_timeout below the budget" in notes
     assert LOCK_TIMEOUT in notes
