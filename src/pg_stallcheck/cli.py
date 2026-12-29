@@ -45,14 +45,14 @@ def parse(arguments: list[str]) -> argparse.Namespace:
 def check(scratch: Scratch, options: argparse.Namespace) -> list[Outcome]:
     migration = read_migration(options.migrations, options.single_transaction)
     schema = create_schema(scratch, options.schema)
-    touched = discover(scratch, schema, migration)
+    locked = discover(scratch, schema, migration)
     with scratch.connect(schema) as connection:
-        tables = with_parents(connection, touched)
+        tables = with_parents(connection, set(locked), locked)
     filled = create_filled(scratch, schema, tables, {table.name: options.rows for table in tables}, options.seed)
     if options.traffic:
         jobs = read_jobs(options.traffic)
     else:
         text = " ".join(path.read_text() for path in options.migrations)
         with scratch.connect(filled) as connection:
-            jobs = generated_jobs(connection, [table for table in tables if table.name in touched], text)
+            jobs = generated_jobs(connection, [table for table in tables if table.name in locked], text)
     return measure(scratch, filled, migration, jobs)

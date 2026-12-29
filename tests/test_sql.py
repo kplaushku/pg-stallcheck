@@ -57,13 +57,3 @@ def test_transaction_left_open_is_an_error(read):
 def test_files_it_cannot_run_are_refused_with_their_line(read, text, message):
     with pytest.raises(StallcheckError, match=message):
         read(text)
-
-
-def test_named_relations_cover_statements_that_refuse_a_transaction(read):
-    names = {
-        "CREATE INDEX CONCURRENTLY i ON shop.orders (a)": [("shop", "orders")],
-        "DROP INDEX CONCURRENTLY shop.i, j": [("shop", "i"), ("j",)],
-        "REINDEX INDEX CONCURRENTLY i": [("i",)],
-        "VACUUM FULL orders": [("orders",)],
-    }
-    assert {s.sql: s.named_relations() for s in read(";".join(names))} == names

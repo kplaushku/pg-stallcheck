@@ -1,12 +1,14 @@
 import random
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import psycopg
-from psycopg import sql
 
-from .schema import Table
+from .errors import StallcheckError
+from .schema import Table, quoted
 from .scratch import Scratch
 
 PAUSE = 0.0005
@@ -35,7 +37,7 @@ class Wait:
     worker: "Worker"
     relation: int | None
     mode: str | None
-    statement: int
+    statement: int = 0
     waited: float = 0
     asked: float = 0
     answered: float = 0
@@ -50,21 +52,18 @@ class Wait:
 def generated_jobs(connection: psycopg.Connection, tables: list[Table], migration: str) -> list[Job]:
     jobs = []
     for table in tables:
-        name = sql.SQL(table.name)
-        where, keys = sql.SQL("false"), []  # still takes the table lock
+        name, where, keys = table.name, "false", []  # still takes the table lock
         if table.unique_keys:
-            columns = [sql.Identifier(column) for column in table.unique_keys[0]]
-            where = sql.SQL(" AND ").join(sql.SQL("{} = %s").format(column) for column in columns)
-            sample = sql.SQL("SELECT {} FROM {} ORDER BY random() LIMIT {}")
-            keys = connection.execute(sample.format(sql.SQL(", ").join(columns), name, KEYS)).fetchall()
-        read = sql.SQL("SELECT 1 FROM {} WHERE {}").format(name, where)
-        jobs.append(Job(f"reads of {table.name}", [read.as_string(connection)], keys))
+            key = table.unique_keys[0]
+            where = " AND ".join(f"{quoted([column])} = %s" for column in key)
+            keys = connection.execute(f"SELECT {quoted(key)} FROM {name} ORDER BY random() LIMIT {KEYS}").fetchall()
+        jobs.append(Job(f"reads of {name}", [f"SELECT 1 FROM {name} WHERE {where}"], keys))
         writable = sorted((c.name for c in table.columns if not c.read_only), key=lambda column: column in migration)
-        write = sql.SQL("DELETE FROM {} WHERE false").format(name)
         if writable:
-            column = sql.Identifier(writable[0])
-            write = sql.SQL("UPDATE {} SET {} = {} WHERE {}").format(name, column, column, where)
-        jobs.append(Job(f"writes to {table.name}", [write.as_string(connection)], keys if writable else []))
+            column = quoted(writable[:1])
+            jobs.append(Job(f"writes to {name}", [f"UPDATE {name} SET {column} = {column} WHERE {where}"], keys))
+        else:
+            jobs.append(Job(f"writes to {name}", [f"DELETE FROM {name} WHERE false"]))
     return jobs
 
 
@@ -96,9 +95,9 @@ class Traffic:
         self.stopping = threading.Event()
         self.session = 0
         self.statement = 0
-        self.spying = False
-        self.spied: set[tuple[int, str]] = set()
         self.waits: list[Wait] = []
+        self._spied: set[tuple[int, str]] | None = None
+        self._blinded: psycopg.Error | None = None
         self._watched = threading.Event()
         self._connection = scratch.connect_unlimited(database)
         workers = [Worker(scratch.connect_unlimited(database), job, self) for job in jobs]
@@ -110,6 +109,9 @@ class Traffic:
             thread.start()
         while not all(worker.runs for worker in self.workers.values()):
             time.sleep(0.01)
+        if failures := [worker.failure[1] for worker in self.workers.values() if worker.failure]:
+            self.__exit__()
+            raise StallcheckError(f"the traffic fails before the migration starts: {failures[0]}")
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -120,8 +122,22 @@ class Traffic:
         self._watcher.join()
         for connection in (self._connection, *(worker.connection for worker in self.workers.values())):
             connection.close()
+        if self._blinded:
+            raise StallcheckError(f"lost sight of the locks, so waits may be missing: {self._blinded}")
+
+    @contextmanager
+    def spy(self) -> Iterator[set[tuple[int, str]]]:
+        self._spied = locks = set()
+        yield locks
+        self._spied = None
 
     def _watch(self) -> None:
+        try:
+            self._look_until_told()
+        except psycopg.Error as error:
+            self._blinded = error
+
+    def _look_until_told(self) -> None:
         seen: dict[tuple[int, str], Wait] = {}
         while not self._watched.is_set():
             statement, asked = self.statement, time.perf_counter()
@@ -133,15 +149,15 @@ class Traffic:
                 if not behind(self.session, pid, blockers):
                     continue
                 blocked.add((pid, since))
-                wait = seen.get((pid, since))
-                if wait is None:
-                    wait = seen[pid, since] = Wait(self.workers[pid], relation, mode, statement)
-                    self.waits.append(wait)
+                if (pid, since) not in seen:
+                    seen[pid, since] = Wait(self.workers[pid], relation, mode)
+                    self.waits.append(seen[pid, since])
+                wait = seen[pid, since]
                 wait.statement, wait.waited, wait.asked, wait.answered = statement, waited, asked, answered
             for key in seen.keys() - blocked:
                 seen.pop(key).gone = answered
-            if self.spying:
-                self.spied.update(self._connection.execute(HELD.format(self.session)).fetchall())
+            if (spied := self._spied) is not None:
+                spied.update(self._connection.execute(HELD.format(self.session)).fetchall())
             time.sleep(PAUSE)
 
 

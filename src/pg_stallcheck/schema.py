@@ -1,6 +1,8 @@
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 
 import psycopg
+from psycopg import sql
 
 from .errors import StallcheckError
 
@@ -14,14 +16,14 @@ FROM pg_attribute a
 JOIN pg_type t ON t.oid = a.atttypid
 JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-WHERE a.attrelid = %s::regclass AND a.attnum > 0 AND NOT a.attisdropped
+WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum"""
 
 UNIQUE_KEYS = """
 SELECT ARRAY(SELECT a.attname::text FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(number, position)
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.number
              WHERE k.position <= i.indnkeyatts ORDER BY k.position)
-FROM pg_index i WHERE i.indrelid = %s::regclass AND i.indisunique
+FROM pg_index i WHERE i.indrelid = to_regclass(%s) AND i.indisunique
 ORDER BY i.indisprimary DESC, i.indexrelid"""
 
 FOREIGN_KEYS = """
@@ -30,16 +32,23 @@ SELECT c.confrelid::regclass::text,
              JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.number ORDER BY k.position),
        ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(number, position)
              JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.number ORDER BY k.position)
-FROM pg_constraint c WHERE c.conrelid = %s::regclass AND c.contype = 'f'
+FROM pg_constraint c WHERE c.conrelid = to_regclass(%s) AND c.contype = 'f'
 ORDER BY c.oid"""
 
 RELATIONS = """
-SELECT c.oid, coalesce(pg_partition_root(t.oid), t.oid)::regclass::text
+SELECT c.oid, c.relname, coalesce(pg_partition_root(t.oid), t.oid)::regclass::text
 FROM pg_class c
 LEFT JOIN pg_index i ON i.indexrelid = c.oid
 JOIN pg_class t ON t.oid = coalesce(i.indrelid, c.oid)
 WHERE t.relkind IN ('r', 'p') AND t.relpersistence <> 't'
   AND t.relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)"""
+
+
+@dataclass(frozen=True)
+class Relation:
+    oid: int
+    name: str
+    table: str
 
 
 @dataclass(frozen=True)
@@ -66,9 +75,19 @@ class Table:
     unique_keys: list[list[str]]
     foreign_keys: list[ForeignKey]
 
+    def obeying(self, later: "Table") -> "Table":
+        own = {column.name for column in self.columns}
+        unique = [key for key in later.unique_keys if key not in self.unique_keys and own.issuperset(key)]
+        foreign = [key for key in later.foreign_keys if key not in self.foreign_keys and own.issuperset(key.columns)]
+        return replace(self, unique_keys=self.unique_keys + unique, foreign_keys=self.foreign_keys + foreign)
 
-def relations(connection: psycopg.Connection) -> dict[int, str]:
-    return dict(connection.execute(RELATIONS).fetchall())
+
+def quoted(names: Iterable[str]) -> str:
+    return ", ".join(sql.Identifier(name).as_string() for name in names)
+
+
+def relations(connection: psycopg.Connection) -> dict[int, Relation]:
+    return {row[0]: Relation(*row) for row in connection.execute(RELATIONS)}
 
 
 def table_name(connection: psycopg.Connection, name: str) -> str:
@@ -87,7 +106,7 @@ def read_table(connection: psycopg.Connection, name: str) -> Table:
     )
 
 
-def with_parents(connection: psycopg.Connection, names: set[str]) -> list[Table]:
+def with_parents(connection: psycopg.Connection, names: set[str], later: dict[str, Table]) -> list[Table]:
     ordered: dict[str, Table] = {}
     visiting: set[str] = set()
 
@@ -96,6 +115,8 @@ def with_parents(connection: psycopg.Connection, names: set[str]) -> list[Table]
             return
         visiting.add(name)
         table = read_table(connection, name)
+        if name in later:
+            table = table.obeying(later[name])
         for key in table.foreign_keys:
             visit(key.parent)
         ordered[name] = table

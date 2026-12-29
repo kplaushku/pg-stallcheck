@@ -3,24 +3,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pglast
-from pglast import ast, visitors
+from pglast import ast
 from pglast.enums import TransactionStmtKind as Kind
 
 from .errors import StallcheckError
 
-SERVER_WIDE = (
-    ast.AlterDatabaseSetStmt,
-    ast.AlterDatabaseStmt,
-    ast.AlterRoleSetStmt,
-    ast.AlterRoleStmt,
-    ast.AlterSystemStmt,
-    ast.CreatedbStmt,
-    ast.CreateRoleStmt,
-    ast.CreateTableSpaceStmt,
-    ast.DropdbStmt,
-    ast.DropRoleStmt,
-    ast.DropTableSpaceStmt,
-)
+SERVER_WIDE = re.compile("(Alter|Create|Drop)(Database|db|Role|System|TableSpace)")
 
 
 @dataclass(frozen=True)
@@ -36,18 +24,6 @@ class Statement:
 
     def is_transaction(self, *kinds: Kind) -> bool:
         return isinstance(self.node, ast.TransactionStmt) and self.node.kind in kinds
-
-    def named_relations(self) -> list[tuple[str, ...]]:
-        found = []
-
-        class Names(visitors.Visitor):
-            def visit_RangeVar(self, _ancestors, node):
-                found.append(tuple(filter(None, (node.schemaname, node.relname))))
-
-        Names()(self.node)
-        if isinstance(self.node, ast.DropStmt):
-            found += [tuple(part.sval for part in name) for name in self.node.objects if isinstance(name, tuple)]
-        return found
 
 
 def read_statements(path: Path) -> list[Statement]:
@@ -70,7 +46,7 @@ def read_statements(path: Path) -> list[Statement]:
         statement = Statement(
             str(path), text.count("\n", 0, raw.stmt_location) + 1, text[raw.stmt_location : end].strip(), raw.stmt
         )
-        if isinstance(raw.stmt, SERVER_WIDE):
+        if SERVER_WIDE.match(type(raw.stmt).__name__):
             raise StallcheckError(
                 f"{statement.place}: this statement changes the whole server, not one database. "
                 "Run it by hand first and leave it out of the check."

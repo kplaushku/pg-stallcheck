@@ -29,7 +29,7 @@ def test_the_seed_goes_first_and_the_generator_does_the_rest(scratch, files):
     )
     schema = create_schema(scratch, [schema_file])
     with scratch.connect(schema) as connection:
-        tables = with_parents(connection, {"orders"})
+        tables = with_parents(connection, {"orders"}, {})
     with pytest.raises(StallcheckError, match=r'check constraint "coupons_code_check".*--seed'):
         create_filled(scratch, schema, tables, ROWS, None)
     with scratch.connect(create_filled(scratch, schema, tables, ROWS, seed_file)) as connection:
