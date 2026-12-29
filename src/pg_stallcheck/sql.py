@@ -8,7 +8,7 @@ from pglast.enums import TransactionStmtKind as Kind
 
 from .errors import StallcheckError
 
-SERVER_WIDE = re.compile("(Alter|Create|Drop)(Database|db|Role|System|TableSpace)")
+SERVER_WIDE = re.compile("(Alter|Create|Drop|Grant)(Database|db|Role|System|TableSpace)")
 
 
 @dataclass(frozen=True)
