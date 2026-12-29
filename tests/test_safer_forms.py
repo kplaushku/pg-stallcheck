@@ -7,8 +7,7 @@ from pg_stallcheck import cli
 SCHEMA = """
 CREATE TABLE customers (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL,
-    amount integer NOT NULL, number text NOT NULL, note text,
-    street text, city text, region text, country text, phone text, email text);
+    amount integer NOT NULL, number text NOT NULL, note text);
 """
 TIMEOUT = "SET lock_timeout = '150ms';"
 BATCHES = (
@@ -57,7 +56,7 @@ FORMS = {
 @pytest.fixture
 def predict(dsn, tmp_path, capsys):
     def predict(migration, orders):
-        tables = f"orders = {orders}\ncustomers = {orders // 10}"
+        tables = f"orders = {{ rows = {orders}, bytes = 300 }}\ncustomers = {orders // 10}"
         for name, text in {"schema.sql": SCHEMA, "tables.toml": tables, "m.sql": migration}.items():
             (tmp_path / name).write_text(text)
         paths = [f"--schema={tmp_path / 'schema.sql'}", f"--tables={tmp_path / 'tables.toml'}", str(tmp_path / "m.sql")]
