@@ -1,36 +1,46 @@
-| operation | lock | 50,000 rows | 250,000 rows | 5,000,000 predicted | and measured | error in each round |
-|---|---|--:|--:|--:|--:|---|
-| add column, constant default | ACCESS EXCLUSIVE on orders | 1 ms | 1 ms | < 119 ms | 2 ms | too short to tell |
-| drop column | ACCESS EXCLUSIVE on orders | 1 ms | 1 ms | < 119 ms | 2 ms | too short to tell |
-| add column, computed default | ACCESS EXCLUSIVE on orders | 42 ms | 193 ms | 3.8 s | 5.4 s | -38%, -29%, -24% |
-| add stored generated column | ACCESS EXCLUSIVE on orders | 22 ms | 98 ms | 1.9 s | 2.8 s | -22%, -22%, -33% |
-| change integer to bigint | ACCESS EXCLUSIVE on orders | 27 ms | 119 ms | 2.3 s | 3.2 s | -17%, -28%, -1% |
-| set not null | ACCESS EXCLUSIVE on orders | 2 ms | 9 ms | 173 ms | 159 ms | +9%, -18%, +6% |
-| add check | ACCESS EXCLUSIVE on orders | 2 ms | 9 ms | 171 ms | 142 ms | +44%, +4%, +0% |
-| add foreign key | SHARE ROW EXCLUSIVE on customers, orders | 6 ms | 20 ms | 355 ms | 427 ms | -11%, -5%, -28% |
-| add unique constraint | ACCESS EXCLUSIVE on orders | 30 ms | 111 ms | 2.0 s | 4.1 s | -55%, -18%, -49% |
-| create index on bigint | SHARE on orders | 10 ms | 41 ms | 769 ms | 604 ms | +43%, +27%, +6% |
-| create index on text | SHARE on orders | 36 ms | 147 ms | 2.7 s | 4.5 s | -36%, -56%, -39% |
-| create gin index on jsonb | SHARE on orders | 47 ms | 985 ms | 23.3 s | 24.3 s | -7%, -1%, -4% |
-| update every row | ROW EXCLUSIVE on orders | 70 ms | 355 ms | 7.4 s | 11.4 s | -31%, -38%, -34% |
-| create index concurrently | SHARE UPDATE EXCLUSIVE on orders | 0 ms | 0 ms | < 119 ms | 0 ms | too short to tell |
+| operation | predicted | measured | error per round |
+|---|--:|--:|---|
+| add column, constant default | < 119 ms | 1 ms | below resolution |
+| drop column | < 119 ms | 1 ms | below resolution |
+| add column, computed default | 3.9 s | 5.6 s | -39%, -28%, -25% |
+| add stored generated column | 2.0 s | 2.9 s | -27%, -36%, -36% |
+| change integer to bigint | 1.9 s | 2.8 s | -23%, -32%, -41% |
+| set not null | 176 ms | 200 ms | -9%, -12%, +7% |
+| add check | 152 ms | 122 ms | +28%, +24%, +15% |
+| add foreign key | 270 ms | 406 ms | -21%, -5%, -34% |
+| add unique constraint | 2.0 s | 4.3 s | -51%, -53%, -54% |
+| create index on bigint | 687 ms | 625 ms | +47%, +2%, +25% |
+| create index on text | 2.8 s | 5.3 s | -38%, -50%, -47% |
+| create gin index on jsonb | 31.6 s | 29.7 s | +0%, +8%, +6% |
+| update every row | 9.3 s | 14.1 s | -27%, -41%, -28% |
+| create index concurrently | < 119 ms | 0 ms | below resolution |
 
-The errors when the same waits are extended in other ways:
+| budget | correct | missed | false alarms |
+|---|--:|--:|--:|
+| 200 ms | 41 | 1 | 0 |
+| 500 ms | 41 | 0 | 1 |
+| 1.0 s | 42 | 0 | 0 |
+| 2.0 s | 37 | 5 | 0 |
+| 4.0 s | 34 | 8 | 0 |
+
+Predicted divided by measured: 0.46 to 1.47.
+
+Error per round with other growth models:
 
 | operation | line | proportional | n log n |
 |---|---|---|---|
-| add column, constant default | too short to tell | too short to tell | too short to tell |
-| drop column | too short to tell | too short to tell | too short to tell |
-| add column, computed default | -38%, -29%, -24% | -37%, -28%, -23% | -25%, -15%, -8% |
-| add stored generated column | -22%, -22%, -33% | -19%, -20%, -31% | -6%, -6%, -20% |
-| change integer to bigint | -17%, -28%, -1% | -16%, -26%, +1% | -1%, -14%, +20% |
-| set not null | +9%, -18%, +6% | +16%, -10%, +15% | +31%, -1%, +28% |
-| add check | +44%, +4%, +0% | +49%, +10%, +12% | +72%, +26%, +22% |
-| add foreign key | -11%, -5%, -28% | -4%, +4%, -20% | +6%, +14%, -13% |
-| add unique constraint | -55%, -18%, -49% | -51%, -11%, -44% | -46%, -1%, -38% |
-| create index on bigint | +43%, +27%, +6% | +51%, +36%, +13% | +72%, +53%, +28% |
-| create index on text | -36%, -56%, -39% | -33%, -53%, -35% | -24%, -47%, -27% |
-| create gin index on jsonb | -7%, -1%, -4% | -21%, -16%, -19% | +12%, +19%, +15% |
-| update every row | -31%, -38%, -34% | -33%, -38%, -36% | -17%, -25%, -20% |
-| create index concurrently | too short to tell | too short to tell | too short to tell |
-| average size | 24% | 25% | 23% |
+| add column, constant default | below resolution | below resolution | below resolution |
+| drop column | below resolution | below resolution | below resolution |
+| add column, computed default | -39%, -28%, -25% | -38%, -27%, -25% | -27%, -13%, -10% |
+| add stored generated column | -27%, -36%, -36% | -26%, -35%, -35% | -12%, -24%, -23% |
+| change integer to bigint | -23%, -32%, -41% | -20%, -29%, -39% | -8%, -18%, -29% |
+| set not null | -9%, -12%, +7% | -2%, -8%, +15% | +9%, +6%, +29% |
+| add check | +28%, +24%, +15% | +35%, +31%, +29% | +53%, +48%, +40% |
+| add foreign key | -21%, -5%, -34% | -11%, +4%, -26% | -6%, +14%, -21% |
+| add unique constraint | -51%, -53%, -54% | -46%, -49%, -50% | -41%, -44%, -44% |
+| create index on bigint | +47%, +2%, +25% | +58%, +9%, +29% | +77%, +22%, +51% |
+| create index on text | -38%, -50%, -47% | -30%, -47%, -43% | -25%, -40%, -36% |
+| create gin index on jsonb | +0%, +8%, +6% | -16%, -10%, -11% | +21%, +30%, +28% |
+| update every row | -27%, -41%, -28% | -31%, -42%, -30% | -12%, -29%, -13% |
+| create index concurrently | below resolution | below resolution | below resolution |
+| average | 28% | 28% | 27% |

@@ -8,7 +8,7 @@ from statistics import mean, median
 
 import psycopg
 
-from pg_stallcheck.check import check, create_filled, create_schema, read_migration, undisturbed
+from pg_stallcheck.check import check, create_filled, create_schema, estimate_wait, read_migration
 from pg_stallcheck.report import duration, lock_names
 from pg_stallcheck.runner import discover, measure
 from pg_stallcheck.schema import with_parents
@@ -42,6 +42,7 @@ OPERATIONS = {
 }
 RESULTS = Path(__file__).with_name("results.json")
 RUNS = 3
+BUDGETS = (200, 500, 1000, 2000, 4000)
 
 
 def main(names: list[str]) -> None:
@@ -53,8 +54,6 @@ def main(names: list[str]) -> None:
         sys.exit(f"no such operation: {', '.join(unknown)}. There are: {', '.join(OPERATIONS)}")
     names = names or list(OPERATIONS)
     results = json.loads(RESULTS.read_text()) if RESULTS.exists() else {}
-    with psycopg.connect("", autocommit=True) as connection:
-        connection.execute("CHECKPOINT")
     with tempfile.TemporaryDirectory() as folder, Scratch("") as scratch:
         predictions = {name: predict(scratch, Path(folder), OPERATIONS[name]) for name in names}
         schema = create_schema(scratch, [Path(folder, "schema.sql")])
@@ -64,9 +63,9 @@ def main(names: list[str]) -> None:
             results.setdefault(name, []).append(predictions[name] | real)
             print(f"{name}: {results[name][-1]}", flush=True)
             RESULTS.write_text(json.dumps(results, indent=1) + "\n")
-    tables = f"{table(results)}\nThe errors when the same waits are extended in other ways:\n\n{other_models(results)}"
-    RESULTS.with_suffix(".md").write_text(tables)
-    print(f"\n{tables}")
+    report = f"{table(results)}\n{summary(results)}\nError per round with other growth models:\n\n{models(results)}"
+    RESULTS.with_suffix(".md").write_text(report)
+    print(f"\n{report}")
 
 
 def predict(scratch: Scratch, folder: Path, operation: str) -> dict:
@@ -111,39 +110,47 @@ def run_for_real(scratch: Scratch, schema: str, file: Path, operation: str, jobs
     locked = discover(scratch, schema, migration)
     jobs = [job for job in jobs if job.label.split()[-1] in locked]
     runs = [measure(scratch, BIG, migration, jobs)[0] for _ in range(RUNS)]
-    return {"real_ms": round(undisturbed(runs), 1), "real_runs_ms": [round(run.held_ms, 1) for run in runs]}
+    return {"real_ms": round(estimate_wait(runs), 1), "real_runs_ms": [round(run.held_ms, 1) for run in runs]}
 
 
 def table(results: dict[str, list[dict]]) -> str:
-    lines = [
-        "| operation | lock | 50,000 rows | 250,000 rows | 5,000,000 predicted | and measured | error in each round |",
-        "|---|---|--:|--:|--:|--:|---|",
-    ]
+    lines = ["| operation | predicted | measured | error per round |", "|---|--:|--:|---|"]
     for name, rounds in in_order(results):
-        small, large, predicted, real = (
-            median(result[f"{key}_ms"] for result in rounds) for key in ("small", "large", "predicted", "real")
-        )
+        predicted, real = (median(result[f"{key}_ms"] for result in rounds) for key in ("predicted", "real"))
         limit = rounds[0]["resolution_ms"]
-        cells = [name, rounds[0]["lock"], duration(small), duration(large)]
-        cells += [f"< {duration(limit)}" if predicted < limit else duration(predicted), duration(real)]
-        lines.append(f"| {' | '.join([*cells, errors(rounds, line)])} |")
+        shown = f"< {duration(limit)}" if predicted < limit else duration(predicted)
+        lines.append(f"| {name} | {shown} | {duration(real)} | {errors(rounds, line)} |")
     return "\n".join(lines) + "\n"
 
 
-def other_models(results: dict[str, list[dict]]) -> str:
-    models = {"line": line, "proportional": proportional, "n log n": n_log_n}
-    lines = [f"| operation | {' | '.join(models)} |", "|---|---|---|---|"]
-    lines += [
-        f"| {' | '.join([name, *(errors(rounds, model) for model in models.values())])} |"
-        for name, rounds in in_order(results)
-    ]
-    told = [
-        result for _, rounds in in_order(results) for result in rounds if result["real_ms"] >= result["resolution_ms"]
-    ]
-    if not told:
-        return "\n".join(lines) + "\n"
-    sizes = [mean(abs(model(result) / result["real_ms"] - 1) for result in told) for model in models.values()]
-    return "\n".join([*lines, f"| average size | {' | '.join(f'{100 * size:.0f}%' for size in sizes)} |"]) + "\n"
+def summary(results: dict[str, list[dict]]) -> str:
+    rounds = [result for _, rounds in in_order(results) for result in rounds]
+    ratios = [result["predicted_ms"] / result["real_ms"] for result in rounds if measurable(result)]
+    lines = ["| budget | correct | missed | false alarms |", "|---|--:|--:|--:|"]
+    for budget in BUDGETS:
+        missed = sum(result["predicted_ms"] <= budget < result["real_ms"] for result in rounds)
+        false_alarms = sum(result["real_ms"] <= budget < result["predicted_ms"] for result in rounds)
+        correct = len(rounds) - missed - false_alarms
+        lines.append(f"| {duration(budget)} | {correct} | {missed} | {false_alarms} |")
+    if ratios:
+        lines += ["", f"Predicted divided by measured: {min(ratios):.2f} to {max(ratios):.2f}."]
+    return "\n".join(lines) + "\n"
+
+
+def models(results: dict[str, list[dict]]) -> str:
+    growth = {"line": line, "proportional": proportional, "n log n": n_log_n}
+    lines = [f"| operation | {' | '.join(growth)} |", "|---|---|---|---|"]
+    for name, rounds in in_order(results):
+        lines.append(f"| {' | '.join([name, *(errors(rounds, model) for model in growth.values())])} |")
+    told = [result for _, rounds in in_order(results) for result in rounds if measurable(result)]
+    if told:
+        averages = [mean(abs(model(result) / result["real_ms"] - 1) for result in told) for model in growth.values()]
+        lines.append(f"| average | {' | '.join(f'{100 * average:.0f}%' for average in averages)} |")
+    return "\n".join(lines) + "\n"
+
+
+def measurable(result: dict) -> bool:
+    return result["real_ms"] >= result["resolution_ms"]
 
 
 def line(result: dict) -> float:
@@ -163,7 +170,7 @@ def n_log_n(result: dict) -> float:
 def errors(rounds: list[dict], model: Callable[[dict], float]) -> str:
     if max(result["real_ms"] for result in rounds) < rounds[0]["resolution_ms"]:
         highest = max(map(model, rounds))
-        return "too short to tell" if highest < rounds[0]["resolution_ms"] else f"up to {duration(highest)} predicted"
+        return "below resolution" if highest < rounds[0]["resolution_ms"] else f"up to {duration(highest)} predicted"
     return ", ".join(f"{100 * (model(result) / result['real_ms'] - 1):+.0f}%" for result in rounds)
 
 

@@ -21,13 +21,13 @@ REPEATS = 5
 class Result:
     statement: Statement
     locks: dict[str, str]
-    waiting: str
+    waiting: list[str]
     small_ms: float
     large_ms: float
     predicted_ms: float
-    outlived: bool
-    broken: list[str]
-    queued_ms: float
+    held_by_transaction: bool
+    failing_traffic: list[str]
+    behind_reader_ms: float
     gave_up: str
 
 
@@ -42,12 +42,12 @@ class Report:
     def over(self, result: Result) -> bool:
         return result.predicted_ms > self.budget_ms
 
-    def queue_over(self, result: Result) -> bool:
-        return result.queued_ms > self.budget_ms
+    def over_behind_reader(self, result: Result) -> bool:
+        return result.behind_reader_ms > self.budget_ms
 
     @property
     def failed(self) -> bool:
-        return any(self.over(result) or self.queue_over(result) for result in self.results)
+        return any(self.over(result) or self.over_behind_reader(result) for result in self.results)
 
 
 def check(
@@ -83,47 +83,48 @@ def check(
             sizes.append((database, jobs))
         queued = measure(scratch, sizes[0][0], migration, sizes[0][1], Reader(set(locked)))
         # Triggers and loops can lock more tables once there are rows.
-        late = {table for outcome in queued for table in outcome.locks} - locked.keys()
-        if not late:
+        missed = {table for outcome in queued for table in outcome.locks} - locked.keys()
+        if not missed:
             break
         with scratch.connect(empty) as connection:
-            locked |= {name: read_table(connection, name) for name in late}
+            locked |= {name: read_table(connection, name) for name in missed}
     passes = []
     for _ in range(2):
         # Alternate the sizes so that a slow spell affects both.
         passes += [[measure(scratch, database, migration, jobs) for database, jobs in sizes] for _ in range(REPEATS)]
-        report = Report(scratch.version, budget_ms, scale, production, extend(scale, passes, queued))
+        report = Report(scratch.version, budget_ms, scale, production, merge_runs(scale, passes, queued))
         if not any(map(report.over, report.results)):
             break
     return report
 
 
-def extend(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome]) -> list[Result]:
+def merge_runs(scale: Scale, passes: list[list[list[Outcome]]], queued: list[Outcome]) -> list[Result]:
     results = []
     for number, behind in enumerate(queued):
         smalls, larges = ([outcomes[number] for outcomes in runs] for runs in zip(*passes, strict=True))
-        small_ms, large_ms = undisturbed(smalls), undisturbed(larges)
+        small_ms, large_ms = estimate_wait(smalls), estimate_wait(larges)
         longest = max(larges, key=lambda run: run.wait_ms)
         runs = (*smalls, *larges)
+        waits = {label: max(run.waiting.get(label, 0) for run in larges) for run in larges for label in run.waiting}
         batches = larges[0].commits > 2 * smalls[0].commits
         results.append(
             Result(
                 statement=longest.statement,
                 locks=strongest(lock for run in runs for lock in run.locks.items()),
-                waiting=longest.waiting,
+                waiting=sorted(label for label, ms in waits.items() if ms > longest.wait_ms / 2),
                 small_ms=small_ms,
                 large_ms=large_ms,
                 predicted_ms=max(small_ms, large_ms) if batches else scale.predict(small_ms, large_ms),
-                outlived=longest.wait_ms > longest.seconds * 1000 + 50,
-                broken=sorted({failure for run in runs for failure in run.broken}),
-                queued_ms=behind.wait_ms,
+                held_by_transaction=longest.wait_ms > longest.seconds * 1000 + 50,
+                failing_traffic=sorted({failure for run in runs for failure in run.failing_traffic}),
+                behind_reader_ms=behind.wait_ms,
                 gave_up=behind.gave_up,
             )
         )
     return results
 
 
-def undisturbed(runs: list[Outcome]) -> float:
+def estimate_wait(runs: list[Outcome]) -> float:
     return min(run.held_ms for run in runs) * max(min(1, run.wait_ms / run.held_ms) for run in runs)
 
 

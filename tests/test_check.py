@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from pg_stallcheck.check import create_filled, create_schema, read_counts
@@ -21,7 +23,7 @@ def files(tmp_path):
     return write
 
 
-def test_the_seed_goes_first_and_the_generator_does_the_rest(scratch, files):
+def test_seed_runs_before_the_generator(scratch, files):
     schema_file, seed_file = files(
         schema=SCHEMA,
         seed="""INSERT INTO coupons SELECT 'A-' || i
@@ -39,7 +41,7 @@ def test_the_seed_goes_first_and_the_generator_does_the_rest(scratch, files):
         assert counts.fetchone() == (300, pytest.approx(290, abs=10), 1000)
 
 
-def test_no_statement_pays_for_the_first_reading_of_the_rows(scratch, files):
+def test_generated_rows_are_vacuumed(scratch, files):
     schema = create_schema(scratch, files(schema="CREATE TABLE t (id bigserial PRIMARY KEY, note text)"))
     with scratch.connect(schema) as connection:
         tables = with_parents(connection, {"t"}, {})
@@ -49,7 +51,7 @@ def test_no_statement_pays_for_the_first_reading_of_the_rows(scratch, files):
     assert visible == pages > 100
 
 
-def test_earlier_migrations_run_in_order_and_may_build_indexes_concurrently(scratch, files):
+def test_schema_files_run_in_order_outside_a_transaction(scratch, files):
     paths = files(
         first="SET search_path = ''; CREATE TABLE public.t (x integer);", second="CREATE INDEX CONCURRENTLY i ON t (x);"
     )
@@ -57,17 +59,14 @@ def test_earlier_migrations_run_in_order_and_may_build_indexes_concurrently(scra
         assert connection.execute("SELECT to_regclass('i')::text").fetchone() == ("i",)
 
 
-def test_a_broken_schema_file_is_reported_with_its_place(scratch, files):
+def test_schema_errors_name_the_file_and_line(scratch, files):
     with pytest.raises(StallcheckError, match=r'broken\.sql:2: relation "nope" does not exist'):
         create_schema(scratch, files(broken="SELECT 1;\nALTER TABLE nope ADD x integer;"))
 
 
-def test_sizes_can_be_written_by_the_production_server(scratch, tmp_path):
+def test_table_sizes_query_writes_a_valid_tables_file(scratch, tmp_path):
     names = ["plain", '"Order Items"', 'shop."Orders"']
-    query = """
-        SELECT format('%s = { rows = %s, bytes = %s }', oid::regclass, rows, greatest(pg_table_size(oid) / rows, 1))
-        FROM pg_class, greatest(reltuples::bigint, 1) AS rows
-        WHERE relkind = 'r' AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)"""
+    query = Path(__file__).parent.parent.joinpath("examples/table_sizes.sql").read_text()
     with scratch.connect(scratch.create()) as connection:
         connection.execute("CREATE SCHEMA shop;" + "".join(f"CREATE TABLE {name} (id integer);" for name in names))
         connection.execute("INSERT INTO plain SELECT generate_series(1, 1234); ANALYZE")
@@ -78,7 +77,7 @@ def test_sizes_can_be_written_by_the_production_server(scratch, tmp_path):
     assert 40 < widths["plain"] < 100
 
 
-def test_a_plain_number_is_a_row_count(scratch, tmp_path):
+def test_plain_number_is_a_row_count(scratch, tmp_path):
     path = tmp_path / "tables.toml"
     path.write_text("a = 7\nshop.b = { rows = 8 }")
     with scratch.connect(scratch.create()) as connection:

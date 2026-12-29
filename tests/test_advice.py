@@ -2,16 +2,16 @@ import re
 
 import pytest
 
-from pg_stallcheck.advice import safer
+from pg_stallcheck.advice import safer_form
 from pg_stallcheck.sql import read_statements
 
 
 @pytest.fixture
 def advise(tmp_path):
-    def advise(sql, outlived=False):
+    def advise(sql, held_by_transaction=False):
         (tmp_path / "m.sql").write_text(sql)
         [statement] = read_statements(tmp_path / "m.sql")
-        return safer(statement, outlived)
+        return safer_form(statement, held_by_transaction)
 
     return advise
 
@@ -29,7 +29,7 @@ def advise(tmp_path):
         ("ALTER TABLE t ADD a uuid DEFAULT gen_random_uuid()", "in batches"),
     ],
 )
-def test_statements_with_a_known_safer_form(advise, sql, form):
+def test_safer_forms(advise, sql, form):
     text, page = advise(sql)
     assert re.search(form, text)
     assert ".html" in page
@@ -46,11 +46,11 @@ def test_statements_with_a_known_safer_form(advise, sql, form):
         "TRUNCATE t",
     ],
 )
-def test_no_advice_is_better_than_repeating_the_statement(advise, sql):
+def test_safe_statements_get_no_suggestion(advise, sql):
     assert advise(sql) is None
 
 
-def test_a_lock_kept_by_the_rest_of_the_transaction_is_about_the_transaction(advise):
-    text, page = advise("ALTER TABLE t ADD a integer", outlived=True)
-    assert text.startswith("The lock outlives the statement")
+def test_lock_held_by_a_long_transaction(advise):
+    text, page = advise("ALTER TABLE t ADD a integer", held_by_transaction=True)
+    assert text.startswith("The lock is held until the transaction ends")
     assert page.endswith("#LOCKING-TABLES")

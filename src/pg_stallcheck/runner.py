@@ -13,9 +13,9 @@ from .errors import StallcheckError
 from .schema import Relation, Table, read_table, relations
 from .scratch import Scratch
 from .sql import Statement
-from .traffic import HELD, Job, Traffic, Wait
+from .traffic import HELD_LOCKS, Job, Traffic, Wait
 
-# Weakest to strongest, each with the index of the weakest mode it conflicts with.
+# Weakest to strongest, each with the index of the weakest mode it conflicts with. SHARE is compatible with itself.
 BLOCKED_FROM = {
     "AccessShareLock": 7,
     "RowShareLock": 6,
@@ -28,27 +28,27 @@ BLOCKED_FROM = {
 }
 MODES = list(BLOCKED_FROM)
 ATTEMPTS = 5
-ROW_WAIT = 1
+ROW_LOCK = MODES.index("RowShareLock")
 
 
 @dataclass
 class Outcome:
     statement: Statement
-    transaction: int
+    transaction_start: int
     locks: dict[str, str]
     seconds: float
     commits: int = 1
     held_ms: float = 0
     wait_ms: float = 0
-    waiting: str = ""
-    broken: list[str] = field(default_factory=list)
+    waiting: dict[str, float] = field(default_factory=dict)
+    failing_traffic: list[str] = field(default_factory=list)
     gave_up: str = ""
 
 
 class Migration:
     def __init__(self, files: list[list[list[Statement]]]):
         self.files = files
-        self.alone: set[Statement] = set()
+        self.outside_transaction: set[Statement] = set()
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ class Reader:
     seconds: float = 5
 
     @contextmanager
-    def reading(self, scratch: Scratch, database: str, known: dict[int, Relation]) -> Iterator[None]:
+    def hold_open(self, scratch: Scratch, database: str, known: dict[int, Relation]) -> Iterator[None]:
         with scratch.connect_unlimited(database) as session:
             wanted = [relation.oid for relation in known.values() if relation.table in self.tables]
             tables = "SELECT oid::regclass::text FROM pg_class WHERE oid = ANY(%s) AND relkind IN ('r', 'p')"
@@ -80,17 +80,16 @@ def discover(scratch: Scratch, schema: str, migration: Migration) -> dict[str, T
         try:
             outcomes = run.play(scratch, database)
         except StallcheckError as error:
-            raise StallcheckError(
-                f"{error}\nThis was the first run, on empty tables, as in any new environment."
-            ) from error
+            raise StallcheckError(f"{error}\nThe migration fails on empty tables.") from error
         locked = set().union(*(outcome.locks for outcome in outcomes))
-        for statement in migration.alone:  # too short to observe on empty tables
+        # Their locks on empty tables are too short to observe.
+        for statement in migration.outside_transaction:
             words = set(re.findall(r"\w+", statement.sql.lower()))
             named = {relation.table for relation in run.known.values() if relation.name.lower() in words}
             if not named and isinstance(statement.node, ast.CallStmt | ast.DoStmt):
                 raise StallcheckError(
-                    f"{statement.place}: this statement commits on its own, which hides the tables it locks. "
-                    "Name them in a comment inside it, as in CALL backfill() /* orders */;"
+                    f"{statement.place}: this statement commits by itself, which hides the tables it locks. "
+                    "Name them in a comment: CALL backfill() /* orders */;"
                 )
             locked |= named
         left = {name: read_table(catalog, name) for name in locked}
@@ -111,17 +110,18 @@ def measure(
     except StallcheckError as error:
         if isinstance(error.__cause__, errors.IntegrityError | errors.DataError):
             raise StallcheckError(
-                f"{error}\nIt worked on empty tables, so the generated rows are the reason. Pass others with --seed."
+                f"{error}\nThe migration works on empty tables, not on the generated rows. Provide rows with --seed."
             ) from error
         raise
     for wait in traffic.waits:
-        outcome = run.culprit(wait)
-        if wait.ms > outcome.wait_ms:
-            outcome.wait_ms, outcome.waiting = wait.ms, wait.worker.job.label
+        outcome = run.attribute(wait)
+        label = wait.worker.job.label
+        outcome.waiting[label] = max(outcome.waiting.get(label, 0), wait.ms)
+        outcome.wait_ms = max(outcome.wait_ms, wait.ms)
     for worker in traffic.workers.values():
         if worker.failure:
             statement, message = worker.failure
-            run.outcomes[statement].broken.append(f"{worker.job.label}: {message}")
+            run.outcomes[statement].failing_traffic.append(f"{worker.job.label}: {message}")
     scratch.drop(database)
     return run.outcomes
 
@@ -143,11 +143,11 @@ class Run:
                 if self.traffic:
                     self.traffic.session = session.info.backend_pid
                 for transaction in file:
-                    behind = self.reader.reading(scratch, database, self.known) if self.reader else nullcontext()
-                    self.run_until_it_goes_through(session, transaction, behind)
+                    behind = self.reader.hold_open(scratch, database, self.known) if self.reader else nullcontext()
+                    self.run_with_retries(session, transaction, behind)
         return self.outcomes
 
-    def run_until_it_goes_through(
+    def run_with_retries(
         self, session: psycopg.Connection, transaction: list[Statement], behind: AbstractContextManager[None]
     ) -> None:
         first, gave_up = len(self.outcomes), {}
@@ -160,7 +160,7 @@ class Run:
                 if not isinstance(error.__cause__, errors.LockNotAvailable | errors.QueryCanceled):
                     raise
                 if attempt == ATTEMPTS - 1:
-                    raise StallcheckError(f"{error}, {ATTEMPTS} times in a row behind your traffic.") from error
+                    raise StallcheckError(f"{error}, after {ATTEMPTS} attempts.") from error
                 gave_up[len(self.outcomes)] = str(error.__cause__) + drop_invalid_indexes(session)
                 del self.outcomes[first:]
         for number, reason in gave_up.items():
@@ -187,28 +187,29 @@ class Run:
     def execute(
         self, session: psycopg.Connection, statement: Statement, only: bool
     ) -> tuple[Iterable[tuple[int, str]], int]:
-        if statement not in self.migration.alone:
+        if statement not in self.migration.outside_transaction:
             try:
                 # One string is one transaction, so the locks are still held.
-                cursor = session.execute(f"{statement.sql}\n;{HELD.format('pg_backend_pid()')}")
+                cursor = session.execute(f"{statement.sql}\n;{HELD_LOCKS.format('pg_backend_pid()')}")
                 while cursor.nextset():
                     pass
                 return cursor.fetchall(), 1
             except (errors.ActiveSqlTransaction, errors.InvalidTransactionTermination):
                 if not only:
                     raise
-                self.migration.alone.add(statement)
+                self.migration.outside_transaction.add(statement)
         before = transactions_so_far(session)
-        with self.traffic.spy() if self.traffic else nullcontext([]) as locks:
+        with self.traffic.record_locks() if self.traffic else nullcontext([]) as locks:
             session.execute(statement.sql)
         return locks, transactions_so_far(session) - before - 1
 
-    def culprit(self, wait: Wait) -> Outcome:
+    def attribute(self, wait: Wait) -> Outcome:
         running = self.outcomes[wait.statement]
-        needed = BLOCKED_FROM[wait.mode] if wait.mode else ROW_WAIT
+        needed = BLOCKED_FROM[wait.mode] if wait.mode else ROW_LOCK
         if relation := self.known.get(wait.relation or 0):
-            for outcome in self.outcomes[running.transaction : wait.statement + 1]:
-                if (mode := outcome.locks.get(relation.table)) and MODES.index(mode) >= needed:
+            for outcome in self.outcomes[running.transaction_start : wait.statement + 1]:
+                mode = outcome.locks.get(relation.table)
+                if mode and MODES.index(mode) >= needed and not wait.mode == mode == "ShareLock":
                     return outcome
         return running
 

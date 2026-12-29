@@ -8,7 +8,7 @@ from pglast.enums import TransactionStmtKind as Kind
 
 from .errors import StallcheckError
 
-SERVER_WIDE = re.compile("(Alter|Create|Drop)(Database|db|Role|System|TableSpace)")
+SERVER_WIDE = re.compile("(Alter|Create|Drop|Grant)(Database|db|Role|System|TableSpace)")
 
 
 @dataclass(frozen=True)
@@ -48,8 +48,8 @@ def read_statements(path: Path) -> list[Statement]:
         )
         if SERVER_WIDE.match(type(raw.stmt).__name__):
             raise StallcheckError(
-                f"{statement.place}: this statement changes the whole server, not one database. "
-                "Run it by hand first and leave it out of the check."
+                f"{statement.place}: this statement affects the whole server. "
+                "Run it separately and leave it out of the check."
             )
         statements.append(statement)
     return statements
@@ -68,5 +68,5 @@ def transactions(statements: list[Statement]) -> list[list[Statement]]:
         elif statement.is_transaction(Kind.TRANS_STMT_COMMIT, Kind.TRANS_STMT_ROLLBACK, Kind.TRANS_STMT_PREPARE):
             opened = None
     if opened:
-        raise StallcheckError(f"{opened.place}: this transaction is never committed, so the server would undo it.")
+        raise StallcheckError(f"{opened.place}: this transaction is never committed.")
     return groups

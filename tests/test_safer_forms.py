@@ -7,8 +7,7 @@ from pg_stallcheck import cli
 SCHEMA = """
 CREATE TABLE customers (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL,
-    amount integer NOT NULL, number text NOT NULL, note text,
-    street text, city text, region text, country text, phone text, email text);
+    amount integer NOT NULL, number text NOT NULL, note text);
 """
 TIMEOUT = "SET lock_timeout = '150ms';"
 BATCHES = (
@@ -57,7 +56,7 @@ FORMS = {
 @pytest.fixture
 def predict(dsn, tmp_path, capsys):
     def predict(migration, orders):
-        tables = f"orders = {orders}\ncustomers = {orders // 10}"
+        tables = f"orders = {{ rows = {orders}, bytes = 300 }}\ncustomers = {orders // 10}"
         for name, text in {"schema.sql": SCHEMA, "tables.toml": tables, "m.sql": migration}.items():
             (tmp_path / name).write_text(text)
         paths = [f"--schema={tmp_path / 'schema.sql'}", f"--tables={tmp_path / 'tables.toml'}", str(tmp_path / "m.sql")]
@@ -69,14 +68,14 @@ def predict(dsn, tmp_path, capsys):
     return predict
 
 
-def test_every_plain_statement_exceeds_the_budget_and_gets_a_suggestion(predict):
+def test_original_statements_exceed_the_budget(predict):
     code, statements = predict(TIMEOUT + "".join(plain for plain, _ in FORMS.values()), orders=20_000_000)
     assert code == 1
     assert [statement["sql"] for statement in statements[1:] if not statement["over_budget"]] == []
     assert [statement["sql"] for statement in statements[1:] if not statement["safer"]] == []
 
 
-def test_every_safer_form_fits_it(predict):
+def test_suggested_statements_stay_within_the_budget(predict):
     code, statements = predict(TIMEOUT + "".join(better for _, better in FORMS.values()), orders=5_000_000)
     over = [
         (statement["sql"], statement["predicted_ms"], statement["behind_reader_ms"])
