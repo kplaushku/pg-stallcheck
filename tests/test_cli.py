@@ -1,24 +1,28 @@
+import json
+
 import pytest
 
 from pg_stallcheck import cli
 
 SCHEMA = "CREATE TABLE orders (id bigserial PRIMARY KEY, amount integer NOT NULL CHECK (amount > 0), note text);"
+HOLDS_THE_LOCK = "BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
 
 
 @pytest.fixture
 def stallcheck(dsn, tmp_path, capsys):
-    def stallcheck(migration, *flags, schema=SCHEMA, **files):
-        arguments = [str(write(tmp_path, "migration", migration)), "--dsn", dsn, "--rows", "1000"]
+    def stallcheck(migration, *flags, tables="orders = 1000", schema=SCHEMA, **files):
+        arguments = [str(write(tmp_path, "migration.sql", migration)), "--dsn", dsn, *flags]
+        arguments += ["--tables", str(write(tmp_path, "tables.toml", tables))]
         for name, text in {"schema": schema, **files}.items():
-            arguments += [f"--{name}", str(write(tmp_path, name, text))]
-        code = cli.command([*arguments, *flags])
+            arguments += [f"--{name}", str(write(tmp_path, f"{name}.sql", text))]
+        code = cli.command(arguments)
         return code, *capsys.readouterr()
 
     return stallcheck
 
 
 def write(folder, name, text):
-    path = folder / f"{name}.sql"
+    path = folder / name
     path.write_text(text)
     return path
 
@@ -30,39 +34,74 @@ def test_version_is_the_packaged_one(capsys):
     assert capsys.readouterr().out == "0.1.0\n"
 
 
-def test_each_statement_is_listed_with_its_lock(stallcheck):
-    code, out, _ = stallcheck("ALTER TABLE orders ADD x integer; CREATE INDEX CONCURRENTLY ON orders (amount);")
+def test_the_exit_code_says_whether_the_longest_wait_fits_the_budget(stallcheck):
+    code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "200ms")
+    assert code == 1
+    assert "OVER" in out
+    assert "ALTER TABLE orders ADD x integer" in out
+    assert "Commit right after it" in out
+    code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "1s")
     assert code == 0
-    first, second = out.splitlines()
-    assert first.endswith("ALTER TABLE orders ADD x integer  AccessExclusiveLock on orders")
-    assert second.endswith("CREATE INDEX CONCURRENTLY ON orders (amount)  ShareUpdateExclusiveLock on orders")
+    assert out.endswith("Within budget.\n")
 
 
 def test_a_single_transaction_keeps_the_lock_until_the_file_ends(stallcheck):
     migration = "ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3);"
-    waits = {}
-    for flags in ([], ["--single-transaction"]):
-        _, out, _ = stallcheck(migration, *flags)
-        waits[len(flags)] = next(int(line.split()[0]) for line in out.splitlines() if "ALTER" in line)
-    assert waits[0] < 50
-    assert waits[1] > 200
+    assert stallcheck(migration, "--budget", "200ms")[0] == 0
+    assert stallcheck(migration, "--budget", "200ms", "--single-transaction")[0] == 1
 
 
 def test_your_own_queries_replace_the_generated_ones(stallcheck):
-    migration = "BEGIN; ALTER TABLE orders ADD x integer; SELECT pg_sleep(0.3); COMMIT;"
-    _, out, _ = stallcheck(migration, traffic="SELECT 'nothing to do with orders'")
-    assert all(line.split()[0] == "0" for line in out.splitlines())
+    assert stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT 'orders are not involved'")[0] == 0
+    code, out, _ = stallcheck(HOLDS_THE_LOCK, "--budget", "200ms", traffic="SELECT max(amount) FROM orders;")
+    assert code == 1
+    assert "SELECT max(amount) FROM orders" in out
+
+
+def test_traffic_that_the_migration_breaks_is_named(stallcheck):
+    code, out, _ = stallcheck("ALTER TABLE orders RENAME note TO memo", traffic="SELECT note FROM orders WHERE id = 1")
+    assert code == 0
+    assert 'this traffic fails, so its waits are unknown: SELECT note FROM orders WHERE id = 1: column "note"' in out
+
+
+def test_json_goes_to_stdout_and_nothing_else_does(stallcheck):
+    _, out, err = stallcheck("ALTER TABLE orders ADD x integer", "--format", "json")
+    assert json.loads(out)["statements"][0]["locks"] == {"orders": "AccessExclusiveLock"}
+    assert err == ""
+
+
+def test_a_migration_that_locks_nothing_passes(stallcheck):
+    code, out, _ = stallcheck("CREATE TABLE fresh (id integer)", tables="")
+    assert (code, out) == (0, "The migration locks no table that exists before it.\n")
 
 
 @pytest.mark.parametrize(
-    ("migration", "message"),
+    ("migration", "files", "message"),
     [
-        ("ALTER TABLE nope ADD x integer", 'migration.sql:1: relation "nope" does not exist'),
-        ("SELECT 1; SELEC 2", 'migration.sql:1: syntax error at or near "SELEC"'),
+        ("ALTER TABLE nope ADD x integer", {}, 'migration.sql:1: relation "nope" does not exist'),
+        ("SELECT 1; SELEC 2", {}, 'migration.sql:1: syntax error at or near "SELEC"'),
+        ("ALTER TABLE orders ADD x integer", {"tables": ""}, "has no row count for orders."),
+        ("ALTER TABLE orders ADD x integer", {"tables": "orders = '5M'"}, "orders must be a number of rows"),
+        ("ALTER TABLE orders ADD x integer", {"tables": "shop.orders = 5"}, "no table named shop.orders"),
+        ("ALTER TABLE orders ADD x integer", {"tables": "orders 5"}, "tables.toml: Expected '='"),
+        (
+            "ALTER TABLE orders ADD x integer",
+            {"traffic": "SELECT nope"},
+            "the traffic fails before the migration starts",
+        ),
+        ("ALTER TABLE orders ALTER note TYPE integer USING note::integer", {}, "It worked on empty tables"),
     ],
 )
-def test_errors_go_to_stderr_with_code_2(stallcheck, migration, message):
-    code, out, err = stallcheck(migration)
+def test_errors_go_to_stderr_with_code_2(stallcheck, migration, files, message):
+    code, out, err = stallcheck(migration, **files)
     assert (code, out) == (2, "")
     assert err.startswith("pg-stallcheck: ")
     assert message in err
+
+
+@pytest.mark.parametrize("budget", ["fast", "-1s", "500", "1ms"])
+def test_a_budget_must_be_a_duration_above_the_noise(budget, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.command(["m.sql", "--schema", "s.sql", "--tables", "t.toml", f"--budget={budget}"])
+    assert exit_.value.code == 2
+    assert "argument --budget" in capsys.readouterr().err
