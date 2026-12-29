@@ -14,15 +14,15 @@ Loops that commit after every batch are not extrapolated, because a batch does n
 
 ## Consequences
 
-- Predictions are between 0.46 and 1.47 times the measured wait, with an average error of 28%. Most errors are on the low side.
-- Rewrites are 23 to 41% too low because long writes are limited by the disk. With the data directory in memory the error is 9 to 11%.
-- Updates of every row are 27 to 41% too low. In memory the error is still 23%, so the disk explains only a part of it.
-- Indexes on text are 38 to 54% too low. Sorting grows faster than linearly, but with `n log n` the error is still 25 to 44%.
+- Predictions are between 0.44 and 1.47 times the measured wait, with an average error of 30%. Most errors are on the low side.
+- Rewrites are 23 to 50% too low because long writes are limited by the disk. With the data directory in memory the error is 9 to 11%.
+- Updates of every row are 27 to 46% too low. In memory the error is still 23%, so the disk explains only a part of it.
+- Indexes on text are 38 to 56% too low. Sorting grows faster than linearly, but with `n log n` the error is still 25 to 47%.
 - A difference of 5 ms between the two sizes can be noise. Extrapolated twenty times that is 119 ms, so smaller waits are reported as below that value and smaller budgets are refused.
 - A check runs the migration 12 times, or 22 times if it is over budget.
 
 ## Alternatives considered
 
-- `n log n` and proportional growth: the average errors are 27% and 28% on the same measurements. `n log n` is closer for rewrites and text indexes and further off for scans and numeric indexes.
+- `n log n` and proportional growth: the average errors are 29% and 31% on the same measurements. `n log n` is closer for rewrites and text indexes and further off for scans and numeric indexes.
 - The shortest wait of several runs: in 250 runs of one index build, 1.2% of all groups of three were below half of the real wait because of queries that arrived late.
 - The median: it needs more than half of the runs to be undisturbed, which a shared CI runner does not guarantee.
