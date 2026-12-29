@@ -4,8 +4,8 @@ import pytest
 
 from pg_stallcheck.errors import StallcheckError
 from pg_stallcheck.fill import fill
-from pg_stallcheck.runner import Migration, Reader, discover, drop_invalid_indexes, measure
-from pg_stallcheck.schema import with_parents
+from pg_stallcheck.runner import Migration, Outcome, Reader, Run, discover, drop_invalid_indexes, measure
+from pg_stallcheck.schema import Relation, with_parents
 from pg_stallcheck.sql import read_statements, transactions
 from pg_stallcheck.traffic import Job, Wait, generated_jobs, is_blocked_by
 
@@ -76,6 +76,15 @@ def test_wait_is_attributed_to_the_statement_that_took_the_lock(check):
     assert alter.held_ms > 280 > alter.seconds * 1000
     assert [begin.wait_ms, sleep.wait_ms, commit.wait_ms] == [0, 0, 0]
     assert sleep.locks == {}
+
+
+def test_wait_is_attributed_to_the_first_conflicting_lock():
+    run = Run(Migration([]), {1: Relation(1, "orders", "orders")})
+    index, alter = (Outcome(None, 0, {"orders": mode}, 0) for mode in ("ShareLock", "AccessExclusiveLock"))
+    run.outcomes = [index, alter]
+    assert run.attribute(Wait(None, 1, "RowExclusiveLock", statement=1)) is index
+    assert run.attribute(Wait(None, 1, "ShareLock", statement=1)) is alter
+    assert run.attribute(Wait(None, 1, "AccessShareLock", statement=1)) is alter
 
 
 def test_autocommit_releases_the_lock_after_each_statement(check):

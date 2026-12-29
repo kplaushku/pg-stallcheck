@@ -15,6 +15,7 @@ from .scratch import Scratch
 from .sql import Statement
 from .traffic import HELD_LOCKS, Job, Traffic, Wait
 
+# Weakest to strongest, each with the index of the weakest mode it conflicts with. SHARE is compatible with itself.
 BLOCKED_FROM = {
     "AccessShareLock": 7,
     "RowShareLock": 6,
@@ -206,7 +207,8 @@ class Run:
         needed = BLOCKED_FROM[wait.mode] if wait.mode else ROW_LOCK
         if relation := self.known.get(wait.relation or 0):
             for outcome in self.outcomes[running.transaction_start : wait.statement + 1]:
-                if (mode := outcome.locks.get(relation.table)) and MODES.index(mode) >= needed:
+                mode = outcome.locks.get(relation.table)
+                if mode and MODES.index(mode) >= needed and not wait.mode == mode == "ShareLock":
                     return outcome
         return running
 
