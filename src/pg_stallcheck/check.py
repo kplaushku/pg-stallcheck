@@ -128,7 +128,7 @@ def read_counts(connection: psycopg.Connection, path: Path, tables: list[Table])
     counts = {}
     for name, count in flatten(given):
         if type(count) is not int or count < 1:
-            raise StallcheckError(f"{path}: {name} must be a number of rows, at least 1, not {count!r}.")
+            raise StallcheckError(f"{path}: {'.'.join(name)} must be a number of rows, at least 1, not {count!r}.")
         counts[table_name(connection, name)] = count
     if missing := [table.name for table in tables if table.name not in counts]:
         raise StallcheckError(
@@ -138,10 +138,10 @@ def read_counts(connection: psycopg.Connection, path: Path, tables: list[Table])
     return {table.name: counts[table.name] for table in tables}
 
 
-def flatten(table: dict, prefix: str = "") -> list[tuple[str, object]]:
+def flatten(table: dict, *prefix: str) -> list[tuple[tuple[str, ...], object]]:
     pairs = []
     for key, value in table.items():
-        pairs += flatten(value, f"{prefix}{key}.") if isinstance(value, dict) else [(prefix + key, value)]
+        pairs += flatten(value, *prefix, key) if isinstance(value, dict) else [((*prefix, key), value)]
     return pairs
 
 

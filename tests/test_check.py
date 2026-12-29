@@ -1,8 +1,8 @@
 import pytest
 
-from pg_stallcheck.check import create_filled, create_schema
+from pg_stallcheck.check import create_filled, create_schema, read_counts
 from pg_stallcheck.errors import StallcheckError
-from pg_stallcheck.schema import with_parents
+from pg_stallcheck.schema import read_table, with_parents
 
 SCHEMA = """
 CREATE TABLE coupons (code text PRIMARY KEY CHECK (code LIKE 'A-%'));
@@ -50,3 +50,16 @@ def test_earlier_migrations_run_in_order_and_may_build_indexes_concurrently(scra
 def test_a_broken_schema_file_is_reported_with_its_place(scratch, files):
     with pytest.raises(StallcheckError, match=r'broken\.sql:2: relation "nope" does not exist'):
         create_schema(scratch, files(broken="SELECT 1;\nALTER TABLE nope ADD x integer;"))
+
+
+def test_row_counts_can_be_written_by_the_production_server(scratch, tmp_path):
+    names = ["plain", '"Order Items"', 'shop."Orders"']
+    query = """SELECT format('%s = %s', oid::regclass, greatest(reltuples, 1)::bigint) FROM pg_class
+               WHERE relkind IN ('r', 'p') AND relnamespace IN ('public'::regnamespace, 'shop'::regnamespace)"""
+    with scratch.connect(scratch.create()) as connection:
+        connection.execute("CREATE SCHEMA shop;" + "".join(f"CREATE TABLE {name} (id integer);" for name in names))
+        connection.execute("INSERT INTO plain SELECT generate_series(1, 1234); ANALYZE")
+        path = tmp_path / "tables.toml"
+        path.write_text("\n".join(line for (line,) in connection.execute(query)))
+        counts = read_counts(connection, path, [read_table(connection, name) for name in names])
+    assert counts == {"plain": 1234, '"Order Items"': 1, 'shop."Orders"': 1}
