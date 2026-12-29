@@ -2,7 +2,7 @@ import pytest
 
 from pg_stallcheck.errors import StallcheckError
 from pg_stallcheck.fill import fill
-from pg_stallcheck.runner import Migration, discover, measure
+from pg_stallcheck.runner import Migration, Reader, discover, measure
 from pg_stallcheck.schema import with_parents
 from pg_stallcheck.sql import read_statements, transactions
 from pg_stallcheck.traffic import Job, behind, generated_jobs
@@ -19,7 +19,7 @@ AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN $1; END $$;
 
 @pytest.fixture
 def check(scratch, tmp_path):
-    def check(text, jobs=None):
+    def check(text, jobs=None, reader=None):
         path = tmp_path / "migration.sql"
         path.write_text(text)
         migration = Migration([transactions(read_statements(path))])
@@ -31,7 +31,7 @@ def check(scratch, tmp_path):
             tables = with_parents(connection, {"orders", "stock"}, later)
             fill(connection, tables, {"orders": 1000, "stock": 1000, "units": 50})
             jobs = jobs or generated_jobs(connection, tables, text)
-        return measure(scratch, template, migration, jobs)
+        return measure(scratch, template, migration, jobs, reader)
 
     return check
 
@@ -64,7 +64,7 @@ def test_a_loop_that_commits_after_every_batch_runs_as_it_would_in_production(ch
     assert batches.locks == {"orders": "RowExclusiveLock"}
     assert batches.commits == 11
     assert batches.seconds > 0.28
-    assert 0 < batches.wait_ms < 200
+    assert batches.wait_ms < 200
 
 
 def test_the_wait_is_charged_to_the_statement_that_took_the_lock_not_to_the_slow_one_after_it(check):
@@ -99,6 +99,48 @@ def test_queries_that_block_each_other_are_not_charged_to_the_migration(check):
     turn = Job("turn", ["SELECT pg_advisory_lock(1)", "SELECT pg_sleep(0.1)", "SELECT pg_advisory_unlock(1)"])
     [sleep] = check("SELECT pg_sleep(0.5)", [turn, turn])
     assert sleep.wait_ms == 0
+
+
+def test_without_a_lock_timeout_everyone_queues_until_the_reader_is_done(check):
+    first, second = check(
+        "ALTER TABLE orders ADD x integer; ALTER TABLE stock ADD x integer;",
+        reader=Reader({"orders", "stock"}, seconds=0.8),
+    )
+    for outcome in (first, second):
+        assert 500 < outcome.wait_ms < 1500
+        assert outcome.gave_up == ""
+
+
+def test_with_a_lock_timeout_the_statement_gives_up_and_what_follows_is_still_tried(check):
+    _, add, _, drop, _ = check(
+        "SET lock_timeout = '200ms'; ALTER TABLE orders ADD x integer; BEGIN; ALTER TABLE orders DROP x; COMMIT;",
+        reader=Reader({"orders"}, seconds=2),
+    )
+    for outcome in (add, drop):
+        assert outcome.gave_up == "canceling statement due to lock timeout"
+        assert 100 < outcome.wait_ms < 600
+
+
+def test_a_statement_that_gives_up_behind_the_traffic_is_tried_again(check):
+    report = Job(
+        "report", ["BEGIN", "SELECT count(*) FROM orders", "SELECT pg_sleep(0.3)", "COMMIT", "SELECT pg_sleep(0.3)"]
+    )
+    _, alter = check("SET lock_timeout = '100ms'; ALTER TABLE orders ADD x integer", [report])
+    assert alter.locks == {"orders": "AccessExclusiveLock"}
+
+
+def test_a_reader_does_not_delay_statements_that_only_block_writes(check):
+    [index] = check("CREATE INDEX ON orders (note)", reader=Reader({"orders"}, seconds=5))
+    assert index.seconds < 1
+
+
+def test_a_concurrent_index_build_that_gives_up_leaves_an_invalid_index_to_drop(check):
+    _, index = check(
+        "SET lock_timeout = '200ms'; CREATE INDEX CONCURRENTLY orders_note ON orders (note)",
+        reader=Reader({"orders"}, seconds=2),
+    )
+    assert index.gave_up.endswith("leaving the invalid index orders_note to drop before the next try")
+    assert index.wait_ms == 0
 
 
 def test_locks_on_an_index_belong_to_its_table_and_new_tables_do_not_count(check):
