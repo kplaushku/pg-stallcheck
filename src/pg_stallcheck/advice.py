@@ -7,39 +7,37 @@ from .sql import Statement
 MANUAL = "https://www.postgresql.org/docs/current/"
 
 CONCURRENTLY = (
-    "CREATE INDEX CONCURRENTLY, outside a transaction. It takes longer and lets writes through.",
+    "Use CREATE INDEX CONCURRENTLY, outside a transaction.",
     "sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY",
 )
-DROP_CONCURRENTLY = ("DROP INDEX CONCURRENTLY, outside a transaction.", "sql-dropindex.html")
-REINDEX_CONCURRENTLY = ("REINDEX ... CONCURRENTLY, outside a transaction.", "sql-reindex.html#SQL-REINDEX-CONCURRENTLY")
+DROP_CONCURRENTLY = ("Use DROP INDEX CONCURRENTLY, outside a transaction.", "sql-dropindex.html")
+REINDEX_CONCURRENTLY = (
+    "Use REINDEX ... CONCURRENTLY, outside a transaction.",
+    "sql-reindex.html#SQL-REINDEX-CONCURRENTLY",
+)
 NOT_VALID = (
-    "ADD CONSTRAINT ... NOT VALID, commit, then VALIDATE CONSTRAINT, which reads the table without blocking writes.",
+    "Use ADD CONSTRAINT ... NOT VALID, then VALIDATE CONSTRAINT in a separate transaction.",
     "sql-altertable.html#SQL-ALTERTABLE-DESC-VALIDATE-CONSTRAINT",
 )
 USING_INDEX = (
-    "CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT ... USING INDEX, which only has to adopt it.",
+    "Use CREATE UNIQUE INDEX CONCURRENTLY, then ADD CONSTRAINT ... USING INDEX.",
     "sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT-USING-INDEX",
 )
 CHECK_FIRST = (
-    "ADD CONSTRAINT ... CHECK (column IS NOT NULL) NOT VALID, commit, VALIDATE CONSTRAINT, then SET NOT NULL, which "
-    "skips the scan because of the valid check. Drop the check afterwards.",
+    "Add CHECK (column IS NOT NULL) NOT VALID, validate it in a separate transaction, then SET NOT NULL and drop it.",
     "sql-altertable.html#SQL-ALTERTABLE-DESC-SET-DROP-NOT-NULL",
 )
 NEW_COLUMN = (
-    "Add a nullable column without a default, which rewrites nothing. Fill it in batches while a trigger keeps new "
-    "rows in step, then switch to it.",
+    "Add a nullable column without a default, keep it in sync with a trigger, fill it in batches, then switch to it.",
     "sql-altertable.html#SQL-ALTERTABLE-NOTES",
 )
-BATCHES = (
-    "Change a few thousand rows per transaction, so that no row stays locked for long.",
-    "explicit-locking.html#LOCKING-ROWS",
-)
+BATCHES = ("Change a few thousand rows per transaction.", "explicit-locking.html#LOCKING-ROWS")
 OWN_TRANSACTION = (
-    "The lock outlives the statement because its transaction goes on. Commit right after it, or take the lock last.",
+    "The lock is held until the transaction ends. Commit right after this statement or move it to the end.",
     "explicit-locking.html#LOCKING-TABLES",
 )
 TIMEOUT = (
-    "SET lock_timeout below the budget before the statement, and run the migration again when it gives up.",
+    "Set lock_timeout below the budget and run the migration again when it is cancelled.",
     "runtime-config-client.html#GUC-LOCK-TIMEOUT",
 )
 
@@ -57,11 +55,11 @@ BY_CONSTRAINT = {
 }
 
 
-def safer(statement: Statement, outlived: bool) -> tuple[str, str] | None:
-    return OWN_TRANSACTION if outlived else rule(statement.node)
+def safer_form(statement: Statement, held_by_transaction: bool) -> tuple[str, str] | None:
+    return OWN_TRANSACTION if held_by_transaction else form_for(statement.node)
 
 
-def rule(node: ast.Node) -> tuple[str, str] | None:
+def form_for(node: ast.Node) -> tuple[str, str] | None:
     match node:
         case ast.IndexStmt(concurrent=False):
             return CONCURRENTLY

@@ -6,6 +6,7 @@ from psycopg import errors, sql
 from .errors import StallcheckError
 from .schema import Column, ForeignKey, Table, quoted
 
+# Hashed, not sequential: indexing sorted values is much cheaper than indexing real ones.
 VALUES = {
     "bigint": "{}",
     "boolean": "{} % 2 = 0",
@@ -81,7 +82,7 @@ def count(connection: psycopg.Connection, table: str) -> int:
 
 
 def insert(table: Table, rows: int, parents: dict[str, int], padding: dict[str, int]) -> str:
-    numbers = distinct_numbers(table, parents)
+    numbers = unique_numbers(table, parents)
     values: dict[str, str] = {}
     joins = []
     for position, key in enumerate(table.foreign_keys):
@@ -91,7 +92,7 @@ def insert(table: Table, rows: int, parents: dict[str, int], padding: dict[str, 
         if not size:
             values |= dict.fromkeys(key.columns, "NULL")
             continue
-        number = numbers.get(key.columns[0]) or scattered(position, size)
+        number = numbers.get(key.columns[0]) or hashed(position, size)
         parent = f"SELECT {quoted(key.parent_columns)}, row_number() OVER () - 1 AS n FROM {key.parent}"
         joins.append(f"JOIN ({parent}) AS p{position} ON p{position}.n = {number} % {size}")
         values |= {
@@ -100,7 +101,7 @@ def insert(table: Table, rows: int, parents: dict[str, int], padding: dict[str, 
         }
     for position, column in enumerate(table.columns):
         if not column.supplied and column.name not in values:
-            number = numbers.get(column.name) or repeating(column, position + 100, rows)
+            number = numbers.get(column.name) or repeatable_number(column, position + 100, rows)
             values[column.name] = value(column.type, column.labels, number)
             if column.name in padding:
                 values[column.name] = PADDING[column.type].format(values[column.name], padding[column.name])
@@ -112,13 +113,13 @@ def insert(table: Table, rows: int, parents: dict[str, int], padding: dict[str, 
     return f"INSERT INTO {target} SELECT {', '.join(values.values())} FROM {source}"
 
 
-def distinct_numbers(table: Table, parents: dict[str, int]) -> dict[str, str]:
+def unique_numbers(table: Table, parents: dict[str, int]) -> dict[str, str]:
     numbers: dict[str, str] = {}
     members: dict[str, Column | ForeignKey] = {column.name: column for column in table.columns}
     members |= {name: key for key in table.foreign_keys for name in key.columns}
     for unique in table.unique_keys:
-        if roomy := [name for name in unique if room(members[name], parents) is None]:
-            numbers.setdefault(roomy[0], "i")
+        if unlimited := [name for name in unique if capacity(members[name], parents) is None]:
+            numbers.setdefault(unlimited[0], "i")
             continue
         stride = 1
         for name in unique:
@@ -126,11 +127,11 @@ def distinct_numbers(table: Table, parents: dict[str, int]) -> dict[str, str]:
                 member = members[name]
                 group = member.columns if isinstance(member, ForeignKey) else [name]
                 numbers |= dict.fromkeys(group, f"((i - 1) / {stride})")
-                stride *= room(member, parents) or 1
+                stride *= capacity(member, parents) or 1
     return numbers
 
 
-def room(member: Column | ForeignKey, parents: dict[str, int]) -> int | None:
+def capacity(member: Column | ForeignKey, parents: dict[str, int]) -> int | None:
     if isinstance(member, ForeignKey):
         return parents[member.parent]
     if member.labels:
@@ -140,15 +141,15 @@ def room(member: Column | ForeignKey, parents: dict[str, int]) -> int | None:
     return None if member.supplied else {"boolean": 2, "smallint": 32767}.get(member.type)
 
 
-def scattered(salt: int, bound: int) -> str:
+def hashed(salt: int, bound: int) -> str:
     return f"abs(hashint8extended(i, {salt}) % {bound})"
 
 
-def repeating(column: Column, salt: int, rows: int) -> str:
+def repeatable_number(column: Column, salt: int, rows: int) -> str:
     if column.type == "bigint":
-        return f"(1 + {scattered(salt, rows)})"
+        return f"(1 + {hashed(salt, rows)})"
     if column.labels or re.match(r"boolean|smallint|integer|numeric|real|double", column.type):
-        return f"(1 + {scattered(salt, 100)})"
+        return f"(1 + {hashed(salt, 100)})"
     return "i"
 
 

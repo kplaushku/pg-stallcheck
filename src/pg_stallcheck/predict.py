@@ -2,9 +2,9 @@ from dataclasses import dataclass
 
 from .errors import StallcheckError
 
-ROWS = 250_000
-EXTENSION = 20
-RATIO = 5
+MIN_ROWS = 250_000
+MAX_EXTRAPOLATION = 20
+SIZE_RATIO = 5
 NOISE_MS = 5
 
 
@@ -15,11 +15,11 @@ class Scale:
     @classmethod
     def choose(cls, production: dict[str, int], rows: int | None) -> "Scale":
         largest = max(production.values())
-        return cls(min(1.0, (rows or max(ROWS, largest / EXTENSION)) / largest))
+        return cls(min(1.0, (rows or max(MIN_ROWS, largest / MAX_EXTRAPOLATION)) / largest))
 
     @property
     def small(self) -> float:
-        return self.large / RATIO
+        return self.large / SIZE_RATIO
 
     def rows(self, production: dict[str, int]) -> tuple[dict[str, int], dict[str, int]]:
         small = {table: min(count, max(200, round(count * self.small))) for table, count in production.items()}
@@ -37,7 +37,7 @@ class Scale:
     def check_budget(self, budget_ms: float, production: dict[str, int]) -> None:
         if self.resolution_ms <= budget_ms:
             return
-        needed = NOISE_MS / (NOISE_MS + budget_ms * (1 - 1 / RATIO)) * max(production.values())
+        needed = NOISE_MS / (NOISE_MS + budget_ms * (1 - 1 / SIZE_RATIO)) * max(production.values())
         raise StallcheckError(
             f"at these sizes a prediction is only good to {self.resolution_ms:.0f} ms, coarser than the budget of "
             f"{budget_ms:g} ms. Use --rows {round(needed + 0.5):_} or more."

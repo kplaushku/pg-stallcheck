@@ -8,7 +8,7 @@ from statistics import mean, median
 
 import psycopg
 
-from pg_stallcheck.check import check, create_filled, create_schema, read_migration, undisturbed
+from pg_stallcheck.check import check, create_filled, create_schema, estimate_wait, read_migration
 from pg_stallcheck.report import duration, lock_names
 from pg_stallcheck.runner import discover, measure
 from pg_stallcheck.schema import with_parents
@@ -111,7 +111,7 @@ def run_for_real(scratch: Scratch, schema: str, file: Path, operation: str, jobs
     locked = discover(scratch, schema, migration)
     jobs = [job for job in jobs if job.label.split()[-1] in locked]
     runs = [measure(scratch, BIG, migration, jobs)[0] for _ in range(RUNS)]
-    return {"real_ms": round(undisturbed(runs), 1), "real_runs_ms": [round(run.held_ms, 1) for run in runs]}
+    return {"real_ms": round(estimate_wait(runs), 1), "real_runs_ms": [round(run.held_ms, 1) for run in runs]}
 
 
 def table(results: dict[str, list[dict]]) -> str:

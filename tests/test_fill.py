@@ -46,7 +46,7 @@ def one(connection, query):
     return connection.execute(query).fetchone()[0]
 
 
-def test_it_fills_related_tables_to_the_requested_size(connection):
+def test_related_tables_are_filled_to_the_requested_size(connection):
     connection.execute(SHOP)
     tables = with_parents(connection, {"line_notes", "order_tags"}, {})
     assert [table.name for table in tables] == [
@@ -58,7 +58,7 @@ def test_it_fills_related_tables_to_the_requested_size(connection):
     assert one(connection, 'SELECT count(DISTINCT customer_id) FROM shop."Orders"') > 400
 
 
-def test_two_runs_generate_the_same_rows(connection, scratch):
+def test_generated_rows_are_deterministic(connection, scratch):
     digest = "SELECT md5(string_agg(o::text, ',' ORDER BY id)) FROM shop.\"Orders\" o"
     digests = set()
     for _ in range(2):
@@ -69,7 +69,7 @@ def test_two_runs_generate_the_same_rows(connection, scratch):
     assert len(digests) == 1
 
 
-def test_values_of_an_indexed_column_do_not_arrive_sorted(connection):
+def test_generated_values_are_not_sorted(connection):
     connection.execute("CREATE TABLE t (id bigserial PRIMARY KEY, account bigint, code text)")
     fill(connection, with_parents(connection, {"t"}, {}), {"t": 2000}, {})
     connection.execute("ANALYZE t")
@@ -78,27 +78,27 @@ def test_values_of_an_indexed_column_do_not_arrive_sorted(connection):
     assert correlation["code"] < 0.1
 
 
-def test_columns_that_only_ride_along_in_a_unique_index_are_not_part_of_the_key(connection):
+def test_included_columns_are_not_part_of_the_key(connection):
     connection.execute("CREATE TABLE t (a boolean NOT NULL, b integer NOT NULL, UNIQUE (b) INCLUDE (a))")
     [table] = with_parents(connection, {"t"}, {})
     assert table.unique_keys == [["b"]]
 
 
-def test_tables_that_have_rows_are_left_alone(connection):
+def test_tables_with_rows_are_not_filled(connection):
     connection.execute("CREATE TABLE t (id serial PRIMARY KEY, x integer); INSERT INTO t (x) VALUES (42)")
     fill(connection, with_parents(connection, {"t"}, {}), {"t": 1000}, {})
     assert connection.execute("SELECT x FROM t").fetchall() == [(42,)]
 
 
 @pytest.mark.parametrize(("type_", "width"), [("text", 900), ("jsonb", 900), ("bytea", 900), ("varchar", 5000)])
-def test_rows_are_as_wide_as_in_production(connection, type_, width):
+def test_rows_have_the_requested_width(connection, type_, width):
     connection.execute(f"CREATE TABLE t (id bigserial PRIMARY KEY, code text UNIQUE, body {type_}, n integer)")
     fill(connection, with_parents(connection, {"t"}, {}), {"t": 2000}, {"t": width})
     assert one(connection, "SELECT pg_table_size('t') / 2000") == pytest.approx(width, rel=0.3)
     assert one(connection, "SELECT max(length(code)) FROM t") == 32
 
 
-def test_a_table_without_a_column_to_pad_keeps_the_width_of_its_types(connection):
+def test_width_is_ignored_without_a_column_to_pad(connection):
     connection.execute("CREATE TABLE t (id bigserial PRIMARY KEY, n integer)")
     fill(connection, with_parents(connection, {"t"}, {}), {"t": 10}, {"t": 900})
     assert one(connection, "SELECT count(*) FROM t") == 10
@@ -116,7 +116,7 @@ def test_a_table_without_a_column_to_pad_keeps_the_width_of_its_types(connection
         ("CREATE TABLE t (b boolean UNIQUE)", 'duplicate key value violates unique constraint "t_b_key"'),
     ],
 )
-def test_what_it_cannot_generate_is_explained(connection, schema, message):
+def test_generator_errors_suggest_a_seed(connection, schema, message):
     connection.execute(schema)
     with pytest.raises(StallcheckError, match=message):
         fill(connection, with_parents(connection, {"t"}, {}), {"t": 50}, {})

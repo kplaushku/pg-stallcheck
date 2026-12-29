@@ -72,7 +72,7 @@ class Table:
     unique_keys: list[list[str]]
     foreign_keys: list[ForeignKey]
 
-    def obeying(self, later: "Table") -> "Table":
+    def with_later_keys(self, later: "Table") -> "Table":
         own = {column.name for column in self.columns}
         unique = [key for key in later.unique_keys if key not in self.unique_keys and own.issuperset(key)]
         foreign = [key for key in later.foreign_keys if key not in self.foreign_keys and own.issuperset(key.columns)]
@@ -113,7 +113,7 @@ def with_parents(connection: psycopg.Connection, names: set[str], later: dict[st
         visiting.add(name)
         table = read_table(connection, name)
         if name in later:
-            table = table.obeying(later[name])
+            table = table.with_later_keys(later[name])
         for key in table.foreign_keys:
             visit(key.parent)
         ordered[name] = table

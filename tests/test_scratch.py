@@ -10,7 +10,7 @@ def databases(dsn):
         return {name for (name,) in connection.execute("SELECT datname FROM pg_database")}
 
 
-def test_databases_are_prefixed_and_dropped_even_after_a_failure(dsn):
+def test_databases_are_dropped_after_a_failure(dsn):
     before = databases(dsn)
     with pytest.raises(RuntimeError), Scratch(dsn) as scratch:
         name = scratch.create()
@@ -21,7 +21,7 @@ def test_databases_are_prefixed_and_dropped_even_after_a_failure(dsn):
     assert databases(dsn) == before
 
 
-def test_a_clone_has_the_rows_of_its_template(scratch):
+def test_create_from_a_template(scratch):
     template = scratch.create()
     with scratch.connect(template) as connection:
         connection.execute("CREATE TABLE t AS SELECT 1 AS x")
@@ -29,7 +29,7 @@ def test_a_clone_has_the_rows_of_its_template(scratch):
         assert connection.execute("SELECT x FROM t").fetchall() == [(1,)]
 
 
-def test_it_refuses_databases_it_did_not_create(scratch, dsn):
+def test_foreign_databases_are_refused(scratch, dsn):
     with pytest.raises(StallcheckError, match="connected to postgres, which this run did not create"):
         scratch.connect("postgres")
     with Scratch(dsn) as other:
@@ -40,7 +40,7 @@ def test_it_refuses_databases_it_did_not_create(scratch, dsn):
             scratch.drop(name)
 
 
-def test_timeouts_in_the_dsn_reach_the_migration_but_not_the_traffic(dsn):
+def test_traffic_connections_have_no_timeouts(dsn):
     with Scratch(dsn + "?options=-c%20lock_timeout%3D400ms") as scratch:
         name = scratch.create()
         with scratch.connect(name) as migration, scratch.connect_unlimited(name) as traffic:
@@ -48,6 +48,6 @@ def test_timeouts_in_the_dsn_reach_the_migration_but_not_the_traffic(dsn):
             assert traffic.execute("SHOW lock_timeout").fetchone() == ("0",)
 
 
-def test_a_server_that_is_not_there_is_reported():
+def test_unreachable_server():
     with pytest.raises(StallcheckError, match="cannot connect to the server in --dsn"):
         Scratch("postgresql://postgres@127.0.0.1:1/postgres")

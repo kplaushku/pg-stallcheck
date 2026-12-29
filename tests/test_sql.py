@@ -25,12 +25,12 @@ def test_statements_keep_their_text_and_line(read):
     ]
 
 
-def test_pg_dump_output_is_read_without_its_psql_lines(read):
+def test_psql_lines_of_pg_dump_are_ignored(read):
     [create] = read("\\restrict LoSU6lm6\n\nCREATE TABLE public.orders (id bigint);\n\n\\unrestrict LoSU6lm6\n")
     assert (create.line, create.sql) == (3, "CREATE TABLE public.orders (id bigint)")
 
 
-def test_statements_between_begin_and_commit_share_a_transaction(read):
+def test_statements_are_grouped_by_transaction(read):
     groups = transactions(read("SELECT 1; BEGIN; SELECT 2; SELECT 3; COMMIT; SELECT 4; START TRANSACTION; ROLLBACK;"))
     assert [[s.sql for s in group] for group in groups] == [
         ["SELECT 1"],
@@ -40,7 +40,7 @@ def test_statements_between_begin_and_commit_share_a_transaction(read):
     ]
 
 
-def test_transaction_left_open_is_an_error(read):
+def test_open_transaction_is_an_error(read):
     with pytest.raises(StallcheckError, match=r"migration\.sql:2: this transaction is never committed"):
         transactions(read("SELECT 1;\nBEGIN;\nSELECT 2;"))
 
@@ -54,6 +54,6 @@ def test_transaction_left_open_is_an_error(read):
         ("ALTER SYSTEM SET wal_level = logical;", "changes the whole server"),
     ],
 )
-def test_files_it_cannot_run_are_refused_with_their_line(read, text, message):
+def test_unsupported_statements_are_refused(read, text, message):
     with pytest.raises(StallcheckError, match=message):
         read(text)

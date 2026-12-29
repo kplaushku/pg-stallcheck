@@ -69,14 +69,14 @@ def predict(dsn, tmp_path, capsys):
     return predict
 
 
-def test_every_plain_statement_exceeds_the_budget_and_gets_a_suggestion(predict):
+def test_original_statements_exceed_the_budget(predict):
     code, statements = predict(TIMEOUT + "".join(plain for plain, _ in FORMS.values()), orders=20_000_000)
     assert code == 1
     assert [statement["sql"] for statement in statements[1:] if not statement["over_budget"]] == []
     assert [statement["sql"] for statement in statements[1:] if not statement["safer"]] == []
 
 
-def test_every_safer_form_fits_it(predict):
+def test_suggested_statements_stay_within_the_budget(predict):
     code, statements = predict(TIMEOUT + "".join(better for _, better in FORMS.values()), orders=5_000_000)
     over = [
         (statement["sql"], statement["predicted_ms"], statement["behind_reader_ms"])
