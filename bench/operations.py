@@ -51,23 +51,45 @@ def main(names: list[str]) -> None:
         return
     if unknown := set(names) - OPERATIONS.keys():
         sys.exit(f"no such operation: {', '.join(unknown)}. There are: {', '.join(OPERATIONS)}")
+    names = names or list(OPERATIONS)
     results = json.loads(RESULTS.read_text()) if RESULTS.exists() else {}
+    with psycopg.connect("", autocommit=True) as connection:
+        connection.execute("CHECKPOINT")
     with tempfile.TemporaryDirectory() as folder, Scratch("") as scratch:
-        files = {name: Path(folder, name) for name in ("schema.sql", "tables.toml", "migration.sql")}
-        files["schema.sql"].write_text(SCHEMA)
-        files["tables.toml"].write_text("\n".join(f"{table} = {rows}" for table, rows in PRODUCTION.items()))
-        schema = create_schema(scratch, [files["schema.sql"]])
-        jobs = build_big_table(scratch, schema, files["migration.sql"])
-        for name in names or OPERATIONS:
-            files["migration.sql"].write_text(f"SET lock_timeout = '1s'; {OPERATIONS[name]}")
-            results.setdefault(name, []).append(compare(scratch, schema, files, jobs))
+        predictions = {name: predict(scratch, Path(folder), OPERATIONS[name]) for name in names}
+        schema = create_schema(scratch, [Path(folder, "schema.sql")])
+        jobs = build_big_table(scratch, schema, Path(folder, "migration.sql"))
+        for name in names:
+            real = run_for_real(scratch, schema, Path(folder, "migration.sql"), OPERATIONS[name], jobs)
+            results.setdefault(name, []).append(predictions[name] | real)
             print(f"{name}: {results[name][-1]}", flush=True)
             RESULTS.write_text(json.dumps(results, indent=1) + "\n")
-    tables = (
-        f"{table(results)}\nThe error when the same two waits are extended in other ways:\n\n{other_models(results)}"
-    )
+    tables = f"{table(results)}\nThe errors when the same waits are extended in other ways:\n\n{other_models(results)}"
     RESULTS.with_suffix(".md").write_text(tables)
     print(f"\n{tables}")
+
+
+def predict(scratch: Scratch, folder: Path, operation: str) -> dict:
+    sizes = "\n".join(f"{table} = {rows}" for table, rows in PRODUCTION.items())
+    migration = f"SET lock_timeout = '1s'; {operation}"
+    for name, content in {"schema.sql": SCHEMA, "tables.toml": sizes, "migration.sql": migration}.items():
+        (folder / name).write_text(content)
+    report = check(
+        scratch,
+        schema=[folder / "schema.sql"],
+        counts=folder / "tables.toml",
+        migrations=[folder / "migration.sql"],
+        budget_ms=500,
+    )
+    result = report.results[-1]
+    return {
+        "postgres": report.version,
+        "lock": lock_names(result.locks),
+        "small_ms": round(result.small_ms, 1),
+        "large_ms": round(result.large_ms, 1),
+        "predicted_ms": round(result.predicted_ms, 1),
+        "resolution_ms": round(report.scale.resolution_ms, 1),
+    }
 
 
 def build_big_table(scratch: Scratch, schema: str, migration: Path) -> list[Job]:
@@ -83,29 +105,13 @@ def build_big_table(scratch: Scratch, schema: str, migration: Path) -> list[Job]
         return generated_jobs(connection, tables, " ".join(OPERATIONS.values()))
 
 
-def compare(scratch: Scratch, schema: str, files: dict[str, Path], jobs: list[Job]) -> dict:
-    report = check(
-        scratch,
-        schema=[files["schema.sql"]],
-        counts=files["tables.toml"],
-        migrations=[files["migration.sql"]],
-        budget_ms=500,
-    )
-    result = report.results[-1]
-    migration = read_migration([files["migration.sql"]], False)
+def run_for_real(scratch: Scratch, schema: str, file: Path, operation: str, jobs: list[Job]) -> dict:
+    file.write_text(operation)
+    migration = read_migration([file], False)
     locked = discover(scratch, schema, migration)
     jobs = [job for job in jobs if job.label.split()[-1] in locked]
-    runs = [measure(scratch, BIG, migration, jobs)[-1] for _ in range(RUNS)]
-    return {
-        "postgres": report.version,
-        "lock": lock_names(result.locks),
-        "small_ms": round(result.small_ms, 1),
-        "large_ms": round(result.large_ms, 1),
-        "predicted_ms": round(result.predicted_ms, 1),
-        "resolution_ms": round(report.scale.resolution_ms, 1),
-        "real_ms": round(undisturbed(runs), 1),
-        "real_runs_ms": [round(run.wait_ms, 1) for run in runs],
-    }
+    runs = [measure(scratch, BIG, migration, jobs)[0] for _ in range(RUNS)]
+    return {"real_ms": round(undisturbed(runs), 1), "real_runs_ms": [round(run.held_ms, 1) for run in runs]}
 
 
 def table(results: dict[str, list[dict]]) -> str:
